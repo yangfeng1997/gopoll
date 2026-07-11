@@ -24,13 +24,9 @@ type NetworkOption struct {
 }
 
 type ListenerOption struct {
-	Network    string
-	Address    string
-	ReuseAddr  bool
-	ReusePort  bool
-	Backlog    int
-	TCPNoDelay bool
-	KeepAlive  bool
+	Network string
+	Address string
+	Backlog int
 }
 
 type EventLoopOption struct {
@@ -109,11 +105,7 @@ type ObservabilityOption struct {
 func DefaultNetworkOption() NetworkOption {
 	return NetworkOption{
 		Listener: ListenerOption{
-			ReuseAddr:  DefaultReuseAddr,
-			ReusePort:  DefaultReusePort,
-			Backlog:    DefaultBacklog,
-			TCPNoDelay: DefaultTCPNoDelay,
-			KeepAlive:  DefaultKeepAlive,
+			Backlog: DefaultBacklog,
 		},
 		EventLoop:  EventLoopOption{NumEventLoop: DefaultNumEventLoop},
 		Poller:     PollerOption{MaxEvents: DefaultMaxPollEvents, MaxTasksPerTick: DefaultMaxTasksPerTick},
@@ -138,21 +130,6 @@ func (o NetworkOption) Normalize() NetworkOption {
 	}
 	if o.EventLoop.HighWatermark <= 0 {
 		o.EventLoop.HighWatermark = DefaultEventLoopHighWatermark
-	}
-	// Restore boolean defaults: zero-value structs (NetworkOption{}) must behave
-	// identically to DefaultNetworkOption(). ReuseAddr, ReusePort, TCPNoDelay,
-	// and KeepAlive should all default to true.
-	if !o.Listener.ReuseAddr {
-		o.Listener.ReuseAddr = true
-	}
-	if !o.Listener.ReusePort {
-		o.Listener.ReusePort = true
-	}
-	if !o.Listener.TCPNoDelay {
-		o.Listener.TCPNoDelay = true
-	}
-	if !o.Listener.KeepAlive {
-		o.Listener.KeepAlive = true
 	}
 	if o.Listener.Backlog <= 0 {
 		o.Listener.Backlog = DefaultBacklog

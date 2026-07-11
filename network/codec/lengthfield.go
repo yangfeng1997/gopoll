@@ -90,6 +90,9 @@ func (c *LengthFieldCodec) EncodeInto(w FrameWriter, cmd packet.CmdID, payload [
 // it is the zero-alloc fast path for per-connection scratch buffers.
 func (c *LengthFieldCodec) EncodeTo(dst *[]byte, cmd packet.CmdID, payload []byte) int {
 	frameLen := 2 + len(payload)
+	if frameLen > c.maxPacketSize {
+		return 0
+	}
 	total := 4 + frameLen
 	if cap(*dst) < total {
 		*dst = make([]byte, total)

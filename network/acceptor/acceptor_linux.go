@@ -336,15 +336,11 @@ func applyAcceptedOptions(fd int, opt option.ListenerOption) error {
 	if opt.Network == "unix" || opt.Network == "unixpacket" {
 		return nil
 	}
-	if opt.TCPNoDelay {
-		if err := unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1); err != nil {
-			return fmt.Errorf("acceptor: TCP_NODELAY: %w", err)
-		}
+	if err := unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1); err != nil {
+		return fmt.Errorf("acceptor: TCP_NODELAY: %w", err)
 	}
-	if opt.KeepAlive {
-		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1); err != nil {
-			return fmt.Errorf("acceptor: SO_KEEPALIVE: %w", err)
-		}
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1); err != nil {
+		return fmt.Errorf("acceptor: SO_KEEPALIVE: %w", err)
 	}
 	return nil
 }

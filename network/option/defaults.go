@@ -10,8 +10,6 @@ import (
 
 const (
 	DefaultNumEventLoop           = 0
-	DefaultReuseAddr              = true
-	DefaultReusePort              = true
 	DefaultBacklog                = 1024
 	DefaultReadBufferSize         = 64 * 1024
 	DefaultWriteBufferSize        = 64 * 1024
@@ -29,8 +27,6 @@ const (
 	DefaultRuntimeHardLimit       = 64 * 1024 * 1024
 	DefaultEventLoopHighWatermark = 8 * 1024 * 1024
 	DefaultTimingWheelSize        = 1024
-	DefaultTCPNoDelay             = true
-	DefaultKeepAlive              = true
 	DefaultMaxTasksPerTick        = 256
 )
 

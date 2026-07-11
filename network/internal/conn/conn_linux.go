@@ -425,12 +425,16 @@ func (s *Conn) WritePacketDirect(cmd packet.CmdID, payload []byte) error {
 	}
 	// Encode into reusable scratch. EncodeTo is a concrete method call
 	// (no interface boxing) — it grows scratch once, then reuses it.
+	var n int
 	if s.concreteCodec != nil {
-		_ = s.concreteCodec.EncodeTo(&s.scratch, cmd, payload)
+		n = s.concreteCodec.EncodeTo(&s.scratch, cmd, payload)
 	} else {
-		_ = s.codec.EncodeTo(&s.scratch, cmd, payload)
+		n = s.codec.EncodeTo(&s.scratch, cmd, payload)
 	}
-	encoded := s.scratch[:encodedLen]
+	if n == 0 {
+		return neterr.ErrPacketTooLarge
+	}
+	encoded := s.scratch[:n]
 	if !s.outbound.Empty() {
 		// Prior pending data: this frame queues behind it.
 		s.appendOutbound(encoded)

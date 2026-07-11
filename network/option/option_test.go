@@ -15,9 +15,6 @@ func TestDefaultNetworkOption(t *testing.T) {
 	if opt.EventLoop.NumEventLoop != runtime.GOMAXPROCS(0) {
 		t.Fatalf("NumEventLoop = %d, want %d", opt.EventLoop.NumEventLoop, runtime.GOMAXPROCS(0))
 	}
-	if !opt.Listener.ReuseAddr || !opt.Listener.ReusePort {
-		t.Fatalf("ReuseAddr and ReusePort must default to true")
-	}
 	if opt.Buffer.MaxPacketSize != 1<<20 {
 		t.Fatalf("MaxPacketSize = %d, want 1MB", opt.Buffer.MaxPacketSize)
 	}
@@ -26,12 +23,6 @@ func TestDefaultNetworkOption(t *testing.T) {
 	}
 	if opt.Timer.Tick != 100*time.Millisecond {
 		t.Fatalf("Timer.Tick = %s, want 100ms", opt.Timer.Tick)
-	}
-	if !opt.Listener.TCPNoDelay {
-		t.Fatal("TCPNoDelay must default to true")
-	}
-	if !opt.Listener.KeepAlive {
-		t.Fatal("KeepAlive must default to true")
 	}
 	if opt.Poller.MaxTasksPerTick != DefaultMaxTasksPerTick {
 		t.Fatalf("MaxTasksPerTick = %d, want %d", opt.Poller.MaxTasksPerTick, DefaultMaxTasksPerTick)

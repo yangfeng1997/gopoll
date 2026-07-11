@@ -69,17 +69,13 @@ func listenTCP4(opt option.ListenerOption) (*Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listener: socket: %w", err)
 	}
-	if opt.ReuseAddr {
-		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
-			safeClose(fd)
-			return nil, fmt.Errorf("listener: SO_REUSEADDR: %w", err)
-		}
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		safeClose(fd)
+		return nil, fmt.Errorf("listener: SO_REUSEADDR: %w", err)
 	}
-	if opt.ReusePort {
-		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
-			safeClose(fd)
-			return nil, fmt.Errorf("listener: SO_REUSEPORT: %w", err)
-		}
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
+		safeClose(fd)
+		return nil, fmt.Errorf("listener: SO_REUSEPORT: %w", err)
 	}
 
 	sa := &unix.SockaddrInet4{Port: port, Addr: ip4}

@@ -44,7 +44,7 @@ func TestAcceptorAcceptsOneConnection(t *testing.T) {
 	port := gsa.(*unix.SockaddrInet4).Port
 
 	accepted := make(chan int, 1)
-	opt := option.ListenerOption{TCPNoDelay: true, KeepAlive: true}
+	opt := option.ListenerOption{}
 	acc := New(fd, func(fd2 int, _ unix.Sockaddr) error {
 		// Verify accepted options were applied: TCP_NODELAY set.
 		v, err := unix.GetsockoptInt(fd2, unix.IPPROTO_TCP, unix.TCP_NODELAY)
@@ -312,7 +312,7 @@ func TestApplyAcceptedOptionsNoTCPForUDS(t *testing.T) {
 	}
 
 	accepted := make(chan int, 1)
-	opt := option.ListenerOption{Network: "unix", TCPNoDelay: true, KeepAlive: true}
+	opt := option.ListenerOption{Network: "unix"}
 	acc := New(fd, func(fd2 int, _ unix.Sockaddr) error {
 		accepted <- fd2
 		return nil

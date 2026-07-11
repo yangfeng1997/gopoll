@@ -18,11 +18,9 @@ import (
 
 func TestListenTCP4BindsActualPort(t *testing.T) {
 	opt := option.ListenerOption{
-		Network:   "tcp",
-		Address:   "127.0.0.1:0",
-		ReuseAddr: true,
-		ReusePort: true,
-		Backlog:   64,
+		Network: "tcp",
+		Address: "127.0.0.1:0",
+		Backlog: 64,
 	}
 	l, err := Listen(opt)
 	if err != nil {
