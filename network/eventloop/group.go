@@ -8,10 +8,35 @@ import (
 	"sync/atomic"
 
 	"gopoll/network/connection"
-	"gopoll/network/internal/connstate"
+	"gopoll/network/internal/conn"
 	neterr "gopoll/network/internal/errors"
 	"gopoll/network/option"
 )
+
+// connCmdPool reuses connCommand objects so SubmitConn pushes are
+// closure-free. Each command is returned to the pool after Run().
+var connCmdPool = sync.Pool{New: func() any { return &connCommand{} }}
+
+// connCommand carries a connection task (lookup + invoke) into the owning
+// loop's task queue without a heap-allocated closure. It is pooled.
+type connCommand struct {
+	loop *EventLoop
+	id   connection.ID
+	gen  connection.Generation
+	task func(*conn.Conn)
+}
+
+// Run performs the identity-checked lookup and invokes the command. It then
+// returns itself to the pool so the backing memory is reused.
+func (c *connCommand) Run() {
+	owner := c.loop.lookupLocal(c.id, c.gen)
+	if owner == nil {
+		return
+	}
+	c.task(owner)
+	c.task = nil // release captured reference
+	connCmdPool.Put(c)
+}
 
 type groupState uint8
 
@@ -87,21 +112,19 @@ func (g *EventLoopGroup) Submit(loopID int, fn func()) error {
 	return g.loops[loopID].Submit(fn)
 }
 
-// SubmitConn implements connstate.ConnRouter, routing a connection command to
-// its owning loop and dropping it silently if the generation is stale.
-func (g *EventLoopGroup) SubmitConn(loopID uint64, id connection.ID, generation connection.Generation, task func(*connstate.State)) error {
+// SubmitConn implements conn.ConnRouter, routing a connection command to
+// its owning loop and dropping it silently if the generation is stale. The
+// underlying loop.SubmitCmd path uses pooled connCommand objects to avoid
+// per-call closure allocation.
+func (g *EventLoopGroup) SubmitConn(loopID uint64, id connection.ID, generation connection.Generation, task func(*conn.Conn)) error {
 	idx := int(loopID)
 	if idx < 0 || idx >= len(g.loops) {
 		return neterr.ErrInvalidOption
 	}
 	loop := g.loops[idx]
-	return loop.Submit(func() {
-		owner := loop.lookupLocal(id, generation)
-		if owner == nil {
-			return
-		}
-		task(owner)
-	})
+	cmd := connCmdPool.Get().(*connCommand)
+	*cmd = connCommand{loop: loop, id: id, gen: generation, task: task}
+	return loop.SubmitCmd(cmd)
 }
 
 func (g *EventLoopGroup) SetFatalHook(fn func(error)) {
@@ -145,7 +168,7 @@ func (g *EventLoopGroup) Start() error {
 		close(startDone)
 		g.startDone = nil
 		g.mu.Unlock()
-		connstate.SetRouter(g.SubmitConn)
+		conn.SetRouter(g.SubmitConn)
 		return nil
 	}
 	g.mu.Unlock()

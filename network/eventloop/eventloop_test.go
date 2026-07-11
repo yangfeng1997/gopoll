@@ -14,7 +14,7 @@ import (
 	"gopoll/network/codec"
 	"gopoll/network/connection"
 	"gopoll/network/handler"
-	"gopoll/network/internal/connstate"
+	"gopoll/network/internal/conn"
 	neterr "gopoll/network/internal/errors"
 	"gopoll/network/option"
 	"gopoll/network/packet"
@@ -428,7 +428,7 @@ func TestCleanupRemovesClosedButRegisteredConnection(t *testing.T) {
 		t.Fatalf("Socketpair: %v", err)
 	}
 	defer unix.Close(fds[1])
-	if err := l.registerAccepted(&fdHandle{fd: fds[0]}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {})); err != nil {
+	if err := l.registerAccepted(&fdGuard{fd: fds[0]}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {})); err != nil {
 		t.Fatalf("registerAccepted: %v", err)
 	}
 	owner := l.owners[fds[0]]
@@ -462,7 +462,7 @@ func TestRegisterAcceptedAddReadFailureLeavesNoState(t *testing.T) {
 	// An invalid fd makes the poller's AddRead fail, exercising the failure
 	// path before any global or local map entry is written.
 	invalidFD := -1
-	err := l.registerAccepted(&fdHandle{fd: invalidFD}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
+	err := l.registerAccepted(&fdGuard{fd: invalidFD}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
 	if err == nil {
 		t.Fatal("registerAccepted with invalid fd unexpectedly succeeded")
 	}
@@ -482,7 +482,7 @@ func TestLookupLocalRejectsStaleGeneration(t *testing.T) {
 		t.Fatalf("Socketpair: %v", err)
 	}
 	defer unix.Close(fds[1])
-	if err := l.registerAccepted(&fdHandle{fd: fds[0]}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {})); err != nil {
+	if err := l.registerAccepted(&fdGuard{fd: fds[0]}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {})); err != nil {
 		t.Fatalf("registerAccepted: %v", err)
 	}
 	owner := l.owners[fds[0]]
@@ -520,7 +520,7 @@ func TestEventLoopGroupSubmitConnRoutesAndDropsStale(t *testing.T) {
 	defer unix.Close(fds[1])
 	regDone := make(chan error, 1)
 	if err := loop1.Submit(func() {
-		regDone <- loop1.registerAccepted(&fdHandle{fd: fds[0]}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
+		regDone <- loop1.registerAccepted(&fdGuard{fd: fds[0]}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
 	}); err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
@@ -544,7 +544,7 @@ func TestEventLoopGroupSubmitConnRoutesAndDropsStale(t *testing.T) {
 	identity := <-ownerCh
 
 	called := make(chan struct{}, 1)
-	if err := g.SubmitConn(1, identity.id, identity.gen, func(*connstate.State) {
+	if err := g.SubmitConn(1, identity.id, identity.gen, func(*conn.Conn) {
 		called <- struct{}{}
 	}); err != nil {
 		t.Fatalf("SubmitConn valid: %v", err)
@@ -556,7 +556,7 @@ func TestEventLoopGroupSubmitConnRoutesAndDropsStale(t *testing.T) {
 	}
 
 	staleCalled := make(chan struct{}, 1)
-	if err := g.SubmitConn(1, identity.id, identity.gen+1, func(*connstate.State) {
+	if err := g.SubmitConn(1, identity.id, identity.gen+1, func(*conn.Conn) {
 		staleCalled <- struct{}{}
 	}); err != nil {
 		t.Fatalf("SubmitConn stale: %v", err)
@@ -1208,14 +1208,14 @@ func TestLoadAwarePickSkipsOverloadedLoop(t *testing.T) {
 		t.Fatalf("Len = %d, want 2", g.Len())
 	}
 	// Artificially inflate loop 0's pending load so Pick must avoid it.
-	g.loops[0].pendingLoad.Store(1 << 20)
+	g.loops[0].load.Store(1 << 20)
 	for i := 0; i < 16; i++ {
 		if picked := g.Pick(); picked != g.loops[1] {
 			t.Fatalf("Pick[%d] = loop %d, want 1 (loop 0 is overloaded)", i, picked.ID())
 		}
 	}
 	// Equalize loads: Pick should distribute across both loops via round-robin.
-	g.loops[0].pendingLoad.Store(0)
+	g.loops[0].load.Store(0)
 	seen := map[int]int{}
 	for i := 0; i < 64; i++ {
 		seen[g.Pick().ID()]++

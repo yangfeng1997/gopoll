@@ -16,17 +16,17 @@ import (
 	"gopoll/network/reactor"
 )
 
-// startBenchEchoReactor spins up a single-loop echo reactor bound to an
+// benchEchoReactor spins up a single-loop echo reactor bound to an
 // ephemeral TCP port. The returned reactor (which also serves as the dial
 // client) and address are wired through t.
-func startBenchEchoReactor(b *testing.B) (*reactor.Reactor, net.Addr) {
+func benchEchoReactor(b *testing.B) (*reactor.Reactor, net.Addr) {
 	b.Helper()
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = 1
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:0"
 	r := reactor.New(opt, handler.HandlerFunc(func(c handler.Connection, p packet.PacketView) {
-		_ = c.WritePacket(p.CmdID, p.Payload)
+		_ = c.WriteDirect(p.CmdID, p.Payload)
 	}))
 	addr, err := r.Listen()
 	if err != nil {
@@ -40,7 +40,7 @@ func startBenchEchoReactor(b *testing.B) (*reactor.Reactor, net.Addr) {
 // single-frame echo over TCP. It reports ns/op and allocs/op; the baseline goal
 // is allocs/op trending toward 0 as buffer/codec pooling matures.
 func BenchmarkTCPEchoPingPong(b *testing.B) {
-	_, addr := startBenchEchoReactor(b)
+	_, addr := benchEchoReactor(b)
 	conn, err := net.Dial("tcp", addr.String())
 	if err != nil {
 		b.Fatalf("Dial: %v", err)
@@ -63,7 +63,7 @@ func BenchmarkTCPEchoPingPong(b *testing.B) {
 // BenchmarkTCPEchoBatched drains a batch of in-flight frames per round-trip to
 // approximate throughput under pipelining rather than strict ping-pong.
 func BenchmarkTCPEchoBatched(b *testing.B) {
-	_, addr := startBenchEchoReactor(b)
+	_, addr := benchEchoReactor(b)
 	conn, err := net.Dial("tcp", addr.String())
 	if err != nil {
 		b.Fatalf("Dial: %v", err)
@@ -100,7 +100,7 @@ func BenchmarkUDSEchoPingPong(b *testing.B) {
 	opt.Listener.Network = "unix"
 	opt.Listener.Address = path
 	r := reactor.New(opt, handler.HandlerFunc(func(c handler.Connection, p packet.PacketView) {
-		_ = c.WritePacket(p.CmdID, p.Payload)
+		_ = c.WriteDirect(p.CmdID, p.Payload)
 	}))
 	addr, err := r.Listen()
 	if err != nil {
@@ -216,7 +216,7 @@ func dialEchoClient(b *testing.B, r *reactor.Reactor, addr string, bufSize int) 
 // client side is a dialed (RoleDialed) connection on the same reactor, not a
 // stdlib net.Conn. This isolates the library's own dial+write+read+dispatch cost.
 func BenchmarkRealClientEchoPingPong(b *testing.B) {
-	r, addr := startBenchEchoReactor(b)
+	r, addr := benchEchoReactor(b)
 	raddr, _ := addr.(*net.TCPAddr)
 	conn, got := dialEchoClient(b, r, raddr.String(), 1)
 	defer conn.Close()
@@ -238,7 +238,7 @@ func BenchmarkRealClientEchoPingPong(b *testing.B) {
 // BenchmarkRealClientEchoBatched pipelines N frames per round-trip through the
 // gopoll client, measuring throughput under in-flight batching.
 func BenchmarkRealClientEchoBatched(b *testing.B) {
-	r, addr := startBenchEchoReactor(b)
+	r, addr := benchEchoReactor(b)
 	raddr, _ := addr.(*net.TCPAddr)
 	const pipeline = 64
 	conn, got := dialEchoClient(b, r, raddr.String(), pipeline)

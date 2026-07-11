@@ -19,7 +19,7 @@ type OutboundBuffer struct {
 	total  int
 }
 
-func NewOutboundBuffer(capacity int) OutboundBuffer {
+func NewOutbound(capacity int) OutboundBuffer {
 	size := capacity
 	if size <= 0 {
 		size = 4096

@@ -14,7 +14,7 @@ type InboundBuffer struct {
 	roff int
 }
 
-func NewInboundBuffer(capacity int) InboundBuffer {
+func NewInbound(capacity int) InboundBuffer {
 	if capacity < 0 {
 		capacity = 0
 	}

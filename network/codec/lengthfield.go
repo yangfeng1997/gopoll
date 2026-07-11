@@ -62,3 +62,43 @@ func (c *LengthFieldCodec) Encode(cmd packet.CmdID, payload []byte) ([]byte, err
 	copy(out[6:], payload)
 	return out, nil
 }
+
+// EncodedLen returns 4 (length prefix) + 2 (cmd) + payloadLen.
+func (c *LengthFieldCodec) EncodedLen(payloadLen int) int {
+	return 4 + 2 + payloadLen
+}
+
+// EncodeInto writes the length prefix, command id, and payload directly into w's
+// backing store, returning the encoded length. It allocates only when w must
+// grow into a fresh (non-pooled) block.
+func (c *LengthFieldCodec) EncodeInto(w FrameWriter, cmd packet.CmdID, payload []byte) (int, error) {
+	frameLen := 2 + len(payload)
+	if frameLen > c.maxPacketSize {
+		return 0, neterr.ErrPacketTooLarge
+	}
+	total := 4 + frameLen
+	buf := w.Alloc(total)
+	binary.BigEndian.PutUint32(buf[:4], uint32(frameLen))
+	binary.BigEndian.PutUint16(buf[4:6], uint16(cmd))
+	copy(buf[6:], payload)
+	return total, nil
+}
+
+// EncodeTo encodes into *dst, which is grown once and reused on subsequent
+// calls. The returned int is the encoded length (always ≥6). Unlike EncodeInto,
+// this is a concrete method receiving a *[]byte with no interface boxing, so
+// it is the zero-alloc fast path for per-connection scratch buffers.
+func (c *LengthFieldCodec) EncodeTo(dst *[]byte, cmd packet.CmdID, payload []byte) int {
+	frameLen := 2 + len(payload)
+	total := 4 + frameLen
+	if cap(*dst) < total {
+		*dst = make([]byte, total)
+	} else {
+		*dst = (*dst)[:total]
+	}
+	buf := *dst
+	binary.BigEndian.PutUint32(buf[:4], uint32(frameLen))
+	binary.BigEndian.PutUint16(buf[4:6], uint16(cmd))
+	copy(buf[6:], payload)
+	return total
+}

@@ -2,12 +2,12 @@
 
 package backpressure
 
-// State describes the backpressure state of a connection's outbound queue.
-type State uint8
+// Conn describes the backpressure state of a connection's outbound queue.
+type Conn uint8
 
 const (
 	// Writable means pending bytes are below the high watermark.
-	Writable State = iota
+	Writable Conn = iota
 	// NonWritable means pending bytes exceed the high watermark but not the hard limit.
 	NonWritable
 	// HardLimitExceeded means pending bytes exceed the hard limit; the connection
@@ -36,8 +36,8 @@ func NewWatermark(high, hard int) Watermark {
 	return Watermark{High: high, Hard: hard}
 }
 
-// Check returns the backpressure State for the given pending byte count.
-func (w Watermark) Check(pending int) State {
+// Check returns the backpressure Conn for the given pending byte count.
+func (w Watermark) Check(pending int) Conn {
 	if w.Hard > 0 && pending > w.Hard {
 		return HardLimitExceeded
 	}

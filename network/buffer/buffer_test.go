@@ -8,7 +8,7 @@ import (
 )
 
 func TestInboundAppendAndBytes(t *testing.T) {
-	b := NewInboundBuffer(16)
+	b := NewInbound(16)
 	b.Append([]byte("hello"))
 	if string(b.Bytes()) != "hello" {
 		t.Fatalf("bytes = %q, want hello", string(b.Bytes()))
@@ -16,7 +16,7 @@ func TestInboundAppendAndBytes(t *testing.T) {
 }
 
 func TestInboundAppendMultiple(t *testing.T) {
-	b := NewInboundBuffer(16)
+	b := NewInbound(16)
 	b.Append([]byte("abc"))
 	b.Append([]byte("def"))
 	if string(b.Bytes()) != "abcdef" {
@@ -25,7 +25,7 @@ func TestInboundAppendMultiple(t *testing.T) {
 }
 
 func TestInboundConsume(t *testing.T) {
-	b := NewInboundBuffer(16)
+	b := NewInbound(16)
 	b.Append([]byte("abcdef"))
 	b.Consume(2)
 	if string(b.Bytes()) != "cdef" {
@@ -34,7 +34,7 @@ func TestInboundConsume(t *testing.T) {
 }
 
 func TestInboundConsumeAll(t *testing.T) {
-	b := NewInboundBuffer(16)
+	b := NewInbound(16)
 	b.Append([]byte("abcdef"))
 	b.Consume(10)
 	if string(b.Bytes()) != "" {
@@ -43,7 +43,7 @@ func TestInboundConsumeAll(t *testing.T) {
 }
 
 func TestInboundConsumeZero(t *testing.T) {
-	b := NewInboundBuffer(16)
+	b := NewInbound(16)
 	b.Append([]byte("abcdef"))
 	b.Consume(0)
 	if string(b.Bytes()) != "abcdef" {
@@ -56,7 +56,7 @@ func TestInboundConsumeZero(t *testing.T) {
 // rewrite, every Consume copied the tail forward, making the decode-consume
 // loop on a stream of sticky small frames O(n²).
 func TestInboundConsumeNoMemmove(t *testing.T) {
-	b := NewInboundBuffer(64)
+	b := NewInbound(64)
 	b.Append([]byte("abcdef"))
 	before := b.Bytes()
 	// Capture the address of the first remaining byte.
@@ -73,7 +73,7 @@ func TestInboundConsumeNoMemmove(t *testing.T) {
 }
 
 func TestInboundConsumeAcrossMultipleAppendsCompactsLazily(t *testing.T) {
-	b := NewInboundBuffer(8)
+	b := NewInbound(8)
 	b.Append([]byte("abcd"))
 	b.Consume(4)
 	b.Append([]byte("efgh"))
@@ -86,7 +86,7 @@ func TestInboundConsumeAcrossMultipleAppendsCompactsLazily(t *testing.T) {
 }
 
 func TestOutboundAppendAndConsume(t *testing.T) {
-	b := NewOutboundBuffer(16)
+	b := NewOutbound(16)
 	b.Append([]byte("hello"))
 	if string(b.Bytes()) != "hello" {
 		t.Fatalf("bytes = %q, want hello", string(b.Bytes()))
@@ -98,7 +98,7 @@ func TestOutboundAppendAndConsume(t *testing.T) {
 }
 
 func TestOutboundLenAndEmpty(t *testing.T) {
-	b := NewOutboundBuffer(16)
+	b := NewOutbound(16)
 	if !b.Empty() {
 		t.Fatalf("new buffer should be empty")
 	}
@@ -115,7 +115,7 @@ func TestOutboundLenAndEmpty(t *testing.T) {
 }
 
 func TestOutboundWriterAllocFlush(t *testing.T) {
-	b := NewOutboundBuffer(16)
+	b := NewOutbound(16)
 	w := b.Writer()
 	p := w.Alloc(4)
 	copy(p, "ping")
@@ -128,7 +128,7 @@ func TestOutboundWriterAllocFlush(t *testing.T) {
 }
 
 func TestOutboundWriterMultipleAllocs(t *testing.T) {
-	b := NewOutboundBuffer(32)
+	b := NewOutbound(32)
 	w := b.Writer()
 	p1 := w.Alloc(3)
 	copy(p1, "abc")
@@ -147,7 +147,7 @@ func TestOutboundWriterMultipleAllocs(t *testing.T) {
 }
 
 func TestOutboundConsumeZero(t *testing.T) {
-	b := NewOutboundBuffer(16)
+	b := NewOutbound(16)
 	b.Append([]byte("data"))
 	b.Consume(0)
 	if string(b.Bytes()) != "data" {
@@ -159,7 +159,7 @@ func TestOutboundConsumeZero(t *testing.T) {
 // returns one slice per non-empty block so a single writev(2) can drain the
 // whole chain.
 func TestOutboundPendingSlicesGathersAcrossBlocks(t *testing.T) {
-	b := NewOutboundBuffer(4) // small blocks force spilling
+	b := NewOutbound(4) // small blocks force spilling
 	b.Append([]byte("AAAA"))
 	b.Append([]byte("BBBB"))
 	b.Append([]byte("CC"))
@@ -189,7 +189,7 @@ func TestOutboundPendingSlicesGathersAcrossBlocks(t *testing.T) {
 // amount across a block boundary releases fully-consumed blocks to the pool
 // and keeps the remainder.
 func TestOutboundConsumeSpansBlockBoundary(t *testing.T) {
-	b := NewOutboundBuffer(4)
+	b := NewOutbound(4)
 	b.Append([]byte("AAAA"))
 	b.Append([]byte("BBBB"))
 	b.Consume(5) // drops all of block 0 + 1 byte of block 1
@@ -205,7 +205,7 @@ func TestOutboundConsumeSpansBlockBoundary(t *testing.T) {
 // fully drained via PendingSlices + a single concatenated write, standing in
 // for writev(2) batching.
 func TestOutboundWritevBatch(t *testing.T) {
-	b := NewOutboundBuffer(4)
+	b := NewOutbound(4)
 	b.Append([]byte("AA"))
 	b.Append([]byte("BB"))
 	b.Append([]byte("CC"))

@@ -14,7 +14,7 @@ import (
 
 	"gopoll/network/connection"
 	"gopoll/network/handler"
-	"gopoll/network/internal/connstate"
+	"gopoll/network/internal/conn"
 	neterr "gopoll/network/internal/errors"
 	"gopoll/network/option"
 	"gopoll/network/poller"
@@ -50,17 +50,17 @@ type EventLoop struct {
 	exiting       atomic.Bool
 	nextID        uint64
 	connections   map[int]handler.Connection
-	owners        map[int]*connstate.State
-	conns         map[connection.ID]*connstate.State
-	connectCtxs   map[int]*connectContext
+	owners        map[int]*conn.Conn
+	conns         map[connection.ID]*conn.Conn
+	connects   map[int]*connectContext
 	attachments   map[int]*poller.Attachment
 	handlers      map[int]handler.Handler
-	fdHandles     map[int]*fdHandle
+	fds     map[int]*fdGuard
 	readBuf       []byte
-	// pendingLoad is the sum of pending bytes across this loop's connections,
+	// load is the sum of pending bytes across this loop's connections,
 	// maintained atomically as connections enqueue/drain writes. It feeds the
 	// load-aware EventLoopGroup.Pick.
-	pendingLoad   atomic.Int64
+	load   atomic.Int64
 	onFatal       func(error)
 	waitPoller    func(*poller.Poller, int, int) ([]poller.Event, error)
 
@@ -72,10 +72,10 @@ func New(id int, opt option.NetworkOption) *EventLoop {
 	return &EventLoop{
 		id: id, opt: opt, tasks: NewTaskQueue(), wheel: timer.NewTimingWheel(opt.Timer.WheelSize),
 		done: make(chan struct{}), connections: make(map[int]handler.Connection),
-		owners: make(map[int]*connstate.State), conns: make(map[connection.ID]*connstate.State),
-		connectCtxs: make(map[int]*connectContext),
+		owners: make(map[int]*conn.Conn), conns: make(map[connection.ID]*conn.Conn),
+		connects: make(map[int]*connectContext),
 		attachments: make(map[int]*poller.Attachment), handlers: make(map[int]handler.Handler),
-		fdHandles: make(map[int]*fdHandle),
+		fds: make(map[int]*fdGuard),
 		readBuf:   make([]byte, opt.Buffer.ReadBufferSize),
 		waitPoller: func(p *poller.Poller, max, timeoutMS int) ([]poller.Event, error) {
 			return p.WaitTimeout(max, timeoutMS)
@@ -101,6 +101,21 @@ func (l *EventLoop) Submit(fn func()) error {
 		return neterr.ErrClosed
 	}
 	becameNonEmpty := l.tasks.Push(fn)
+	if becameNonEmpty && l.poller != nil {
+		return l.poller.Wakeup()
+	}
+	return nil
+}
+
+// SubmitCmd pushes a pooled Runnable command. The command must return itself to
+// its pool in Run(). It is the closure-free counterpart to Submit.
+func (l *EventLoop) SubmitCmd(r Runnable) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopped || l.exiting.Load() || l.stopRequested.Load() {
+		return neterr.ErrClosed
+	}
+	becameNonEmpty := l.tasks.PushCmd(r)
 	if becameNonEmpty && l.poller != nil {
 		return l.poller.Wakeup()
 	}
@@ -228,12 +243,12 @@ const (
 	registrationCancelled
 )
 
-type fdHandle struct {
+type fdGuard struct {
 	fd     int
 	closed atomic.Bool
 }
 
-func (h *fdHandle) Close() error {
+func (h *fdGuard) Close() error {
 	if h == nil || !h.closed.CompareAndSwap(false, true) {
 		return nil
 	}
@@ -247,10 +262,10 @@ func (h *fdHandle) Close() error {
 type registration struct {
 	state  atomic.Int32
 	result chan error
-	handle *fdHandle
+	handle *fdGuard
 }
 
-func (r *registration) run(fn func(*fdHandle) error) {
+func (r *registration) run(fn func(*fdGuard) error) {
 	if !r.state.CompareAndSwap(registrationPending, registrationRunning) {
 		return
 	}
@@ -274,9 +289,9 @@ func (r *registration) cancel() bool {
 // RegisterAccepted synchronously transfers fd ownership to this loop. On any
 // error it closes fd, so callers must not close it after invoking this method.
 func (l *EventLoop) RegisterAccepted(fd int, h handler.Handler) error {
-	r := &registration{result: make(chan error, 1), handle: &fdHandle{fd: fd}}
+	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
-		r.run(func(handle *fdHandle) error {
+		r.run(func(handle *fdGuard) error {
 			if l.registrationRunningForTest != nil {
 				l.registrationRunningForTest(r)
 			}
@@ -309,11 +324,11 @@ func (l *EventLoop) RegisterAccepted(fd int, h handler.Handler) error {
 	}
 }
 
-func (l *EventLoop) registerAccepted(handle *fdHandle, h handler.Handler) error {
+func (l *EventLoop) registerAccepted(handle *fdGuard, h handler.Handler) error {
 	return l.registerEstablished(handle, connection.RoleAccepted, h)
 }
 
-func (l *EventLoop) registerEstablished(handle *fdHandle, role connection.Role, h handler.Handler) error {
+func (l *EventLoop) registerEstablished(handle *fdGuard, role connection.Role, h handler.Handler) error {
 	fd := handle.fd
 	if l.stopRequested.Load() {
 		_ = handle.Close()
@@ -326,39 +341,39 @@ func (l *EventLoop) registerEstablished(handle *fdHandle, role connection.Role, 
 	l.nextID++
 	id := connection.ID(l.nextID)
 	gen := connection.Generation(l.nextID)
-	ops := connstate.Callbacks{
+	ops := conn.Callbacks{
 		Submit:         l.Submit,
 		EnableWrite:    l.enableWrite,
 		DisableWrite:   l.disableWrite,
-		EnableRead:     l.enableRead,
-		DisableRead:    l.disableRead,
+		ResumeRead:     l.enableRead,
+		PauseRead:    l.disableRead,
 		OnPendingDelta: l.onPendingDelta,
 		ScheduleTimer:  l.scheduleTimer,
 		Close:          l.closeConnection,
 	}
-	owner := connstate.NewState(fd, uint64(l.id), id, gen, role, ops,
+	owner := conn.New(fd, uint64(l.id), id, gen, role, ops,
 		l.opt.Codec.Factory(l.opt.Buffer), l.opt)
 	att := &poller.Attachment{FD: fd, UserData: owner}
 	if err := l.poller.AddRead(att, l.opt.Poller.EdgeTriggered); err != nil {
 		_ = handle.Close()
 		return err
 	}
-	owner.PublishPending()
-	l.connections[fd] = owner.Ref()
+	owner.Publish()
+	l.connections[fd] = owner.Handle()
 	l.owners[fd] = owner
 	l.conns[id] = owner
 	l.attachments[fd] = att
 	l.handlers[fd] = h
-	l.fdHandles[fd] = handle
+	l.fds[fd] = handle
 	owner.StartTimers(l.wheel.NowTick, l.wheel.After)
-	h.OnOpen(owner.Ref())
+	h.OnOpen(owner.Handle())
 	return nil
 }
 
 // lookupLocal resolves a connection by identity, validating that generation
 // still matches the live owner. It is safe only when called from this loop's
 // own goroutine (i.e. from within a task submitted via Submit).
-func (l *EventLoop) lookupLocal(id connection.ID, generation connection.Generation) *connstate.State {
+func (l *EventLoop) lookupLocal(id connection.ID, generation connection.Generation) *conn.Conn {
 	owner, ok := l.conns[id]
 	if !ok || owner.Generation() != generation {
 		return nil
@@ -371,14 +386,14 @@ func (l *EventLoop) handleIO(ev poller.Event) {
 		return
 	}
 	switch ud := ev.Attachment.UserData.(type) {
-	case *connstate.State:
+	case *conn.Conn:
 		l.handleConnIO(ev, ud)
 	case *connectContext:
 		l.handleConnectComplete(ud)
 	}
 }
 
-func (l *EventLoop) handleConnIO(ev poller.Event, owner *connstate.State) {
+func (l *EventLoop) handleConnIO(ev poller.Event, owner *conn.Conn) {
 	if owner == nil || owner.IsClosed() {
 		return
 	}
@@ -388,7 +403,9 @@ func (l *EventLoop) handleConnIO(ev poller.Event, owner *connstate.State) {
 		return
 	}
 	if ev.Readable {
+		conn.SetActiveConn(owner)
 		more, err := owner.ReadAndDispatch(h, l.readBuf, l.opt.Connection.ReadBudget, l.opt.Connection.MaxPacketsPerRead, l.opt.Poller.EdgeTriggered)
+		conn.ClearActiveConn()
 		if err != nil {
 			_ = l.closeConnection(owner, err)
 			return
@@ -417,7 +434,7 @@ func (l *EventLoop) handleConnIO(ev poller.Event, owner *connstate.State) {
 // distinguish connect completion from normal connection I/O.
 type connectContext struct {
 	fd       int
-	handle   *fdHandle
+	handle   *fdGuard
 	h        handler.Handler
 	timer    *timer.Entry
 	onResult func(handler.Connection, error)
@@ -427,12 +444,12 @@ type connectContext struct {
 // RegisterConnecting registers fd for connect-completion notification. It is
 // synchronous: it returns nil once the connect interest is armed, or an error
 // if the loop is closing. The actual connect result is delivered asynchronously
-// via onResult(ref, nil) on success or onResult(nil, err) on failure/timeout.
+// via onResult(handle, nil) on success or onResult(nil, err) on failure/timeout.
 // timeoutTicks is in TimingWheel ticks (0 means a single tick).
 func (l *EventLoop) RegisterConnecting(fd int, h handler.Handler, timeoutTicks uint64, onResult func(handler.Connection, error)) error {
-	r := &registration{result: make(chan error, 1), handle: &fdHandle{fd: fd}}
+	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
-		r.run(func(handle *fdHandle) error {
+		r.run(func(handle *fdGuard) error {
 			if l.registrationRunningForTest != nil {
 				l.registrationRunningForTest(r)
 			}
@@ -463,7 +480,7 @@ func (l *EventLoop) RegisterConnecting(fd int, h handler.Handler, timeoutTicks u
 	}
 }
 
-func (l *EventLoop) registerConnecting(handle *fdHandle, h handler.Handler, timeoutTicks uint64, onResult func(handler.Connection, error)) error {
+func (l *EventLoop) registerConnecting(handle *fdGuard, h handler.Handler, timeoutTicks uint64, onResult func(handler.Connection, error)) error {
 	fd := handle.fd
 	if l.stopRequested.Load() {
 		_ = handle.Close()
@@ -484,7 +501,7 @@ func (l *EventLoop) registerConnecting(handle *fdHandle, h handler.Handler, time
 		_ = handle.Close()
 		return err
 	}
-	l.connectCtxs[fd] = ctx
+	l.connects[fd] = ctx
 	l.attachments[fd] = att
 	if timeoutTicks > 0 {
 		ctx.timer = l.wheel.After(timeoutTicks, func() { l.handleConnectTimeout(ctx) })
@@ -497,9 +514,9 @@ func (l *EventLoop) registerConnecting(handle *fdHandle, h handler.Handler, time
 // delivers its facade via onResult. It is synchronous: it returns nil once the
 // connection is registered (and onResult has been invoked on the owning loop).
 func (l *EventLoop) RegisterDialed(fd int, h handler.Handler, onResult func(handler.Connection, error)) error {
-	r := &registration{result: make(chan error, 1), handle: &fdHandle{fd: fd}}
+	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
-		r.run(func(handle *fdHandle) error {
+		r.run(func(handle *fdGuard) error {
 			if l.registrationRunningForTest != nil {
 				l.registrationRunningForTest(r)
 			}
@@ -517,7 +534,7 @@ func (l *EventLoop) RegisterDialed(fd int, h handler.Handler, onResult func(hand
 				onResult(nil, neterr.ErrClosed)
 				return neterr.ErrClosed
 			}
-			onResult(owner.Ref(), nil)
+			onResult(owner.Handle(), nil)
 			return nil
 		})
 	}); err != nil {
@@ -566,7 +583,7 @@ func (l *EventLoop) handleConnectComplete(ctx *connectContext) {
 	if ctx.timer != nil {
 		l.wheel.Cancel(ctx.timer)
 	}
-	delete(l.connectCtxs, fd)
+	delete(l.connects, fd)
 	delete(l.attachments, fd)
 	_ = l.poller.Delete(fd)
 	if err := l.registerEstablished(ctx.handle, connection.RoleDialed, ctx.h); err != nil {
@@ -579,7 +596,7 @@ func (l *EventLoop) handleConnectComplete(ctx *connectContext) {
 		ctx.onResult(nil, neterr.ErrClosed)
 		return
 	}
-	ctx.onResult(owner.Ref(), nil)
+	ctx.onResult(owner.Handle(), nil)
 }
 
 // handleConnectTimeout runs when the connect deadline fires before completion.
@@ -597,14 +614,14 @@ func (l *EventLoop) failConnect(ctx *connectContext, cause error) {
 	}
 	ctx.settled = true
 	fd := ctx.fd
-	delete(l.connectCtxs, fd)
+	delete(l.connects, fd)
 	delete(l.attachments, fd)
 	_ = l.poller.Delete(fd)
 	_ = ctx.handle.Close()
 	ctx.onResult(nil, cause)
 }
 
-func (l *EventLoop) enableWrite(owner *connstate.State) error {
+func (l *EventLoop) enableWrite(owner *conn.Conn) error {
 	if owner == nil {
 		return neterr.ErrClosed
 	}
@@ -616,7 +633,7 @@ func (l *EventLoop) enableWrite(owner *connstate.State) error {
 	return l.poller.ModReadWrite(att, l.opt.Poller.EdgeTriggered)
 }
 
-func (l *EventLoop) disableWrite(owner *connstate.State) error {
+func (l *EventLoop) disableWrite(owner *conn.Conn) error {
 	if owner == nil {
 		return neterr.ErrClosed
 	}
@@ -628,7 +645,7 @@ func (l *EventLoop) disableWrite(owner *connstate.State) error {
 	// When disabling write after a flush, restore read-pause state: if the
 	// connection is under read backpressure keep EPOLLIN off (ModWrite), else
 	// drop back to read-only (ModRead).
-	if owner.ReadDisabled() {
+	if owner.ReadPaused() {
 		return l.poller.ModWrite(att, l.opt.Poller.EdgeTriggered)
 	}
 	return l.poller.ModRead(att, l.opt.Poller.EdgeTriggered)
@@ -636,7 +653,7 @@ func (l *EventLoop) disableWrite(owner *connstate.State) error {
 
 // enableRead resumes EPOLLIN after outbound backpressure drained below the low
 // watermark. It is invoked only on the owning loop.
-func (l *EventLoop) enableRead(owner *connstate.State) error {
+func (l *EventLoop) enableRead(owner *conn.Conn) error {
 	if owner == nil {
 		return neterr.ErrClosed
 	}
@@ -646,7 +663,7 @@ func (l *EventLoop) enableRead(owner *connstate.State) error {
 		return neterr.ErrClosed
 	}
 	// Pick the combined mode that reflects current write interest.
-	if owner.WriteEnabled() {
+	if owner.WriteArmed() {
 		return l.poller.ModReadWrite(att, l.opt.Poller.EdgeTriggered)
 	}
 	return l.poller.ModRead(att, l.opt.Poller.EdgeTriggered)
@@ -654,7 +671,7 @@ func (l *EventLoop) enableRead(owner *connstate.State) error {
 
 // disableRead pauses EPOLLIN under outbound backpressure, keeping EPOLLOUT if
 // writes are pending so drains continue.
-func (l *EventLoop) disableRead(owner *connstate.State) error {
+func (l *EventLoop) disableRead(owner *conn.Conn) error {
 	if owner == nil {
 		return neterr.ErrClosed
 	}
@@ -663,7 +680,7 @@ func (l *EventLoop) disableRead(owner *connstate.State) error {
 	if att == nil || l.owners[fd] != owner {
 		return neterr.ErrClosed
 	}
-	if owner.WriteEnabled() {
+	if owner.WriteArmed() {
 		// Keep EPOLLOUT; read stays armed via ModReadWrite would also keep
 		// EPOLLIN, so we must use ModWrite to drop EPOLLIN while keeping write.
 		return l.poller.ModWrite(att, l.opt.Poller.EdgeTriggered)
@@ -676,27 +693,29 @@ func (l *EventLoop) disableRead(owner *connstate.State) error {
 // onPendingDelta maintains the loop's aggregate pending-byte counter for
 // load-aware scheduling.
 func (l *EventLoop) onPendingDelta(delta int64) {
-	l.pendingLoad.Add(delta)
+	l.load.Add(delta)
 }
 
 // scheduleTimer arms a one-shot timer on this loop's TimingWheel.
-func (l *EventLoop) scheduleTimer(_ *connstate.State, ticks uint64, cb timer.Callback) *timer.Entry {
+func (l *EventLoop) scheduleTimer(_ *conn.Conn, ticks uint64, cb timer.Callback) *timer.Entry {
 	return l.wheel.After(ticks, cb)
 }
 
 // PendingBytes returns the aggregate pending write bytes across this loop's
 // connections. Safe to call from any goroutine.
 func (l *EventLoop) PendingBytes() int64 {
-	return l.pendingLoad.Load()
+	return l.load.Load()
 }
 
-func (l *EventLoop) continueRead(owner *connstate.State) error {
+func (l *EventLoop) continueRead(owner *conn.Conn) error {
 	return l.Submit(func() {
 		if owner == nil || owner.IsClosed() || l.owners[owner.FD()] != owner {
 			return
 		}
+		conn.SetActiveConn(owner)
 		h := l.handlers[owner.FD()]
 		more, err := owner.ReadAndDispatch(h, l.readBuf, l.opt.Connection.ReadBudget, l.opt.Connection.MaxPacketsPerRead, l.opt.Poller.EdgeTriggered)
+		conn.ClearActiveConn()
 		if err != nil {
 			_ = l.closeConnection(owner, err)
 			return
@@ -707,7 +726,7 @@ func (l *EventLoop) continueRead(owner *connstate.State) error {
 	})
 }
 
-func (l *EventLoop) continueWrite(owner *connstate.State) error {
+func (l *EventLoop) continueWrite(owner *conn.Conn) error {
 	return l.Submit(func() {
 		if owner == nil || owner.IsClosed() || l.owners[owner.FD()] != owner {
 			return
@@ -723,7 +742,7 @@ func (l *EventLoop) continueWrite(owner *connstate.State) error {
 	})
 }
 
-func (l *EventLoop) closeConnection(owner *connstate.State, cause error) error {
+func (l *EventLoop) closeConnection(owner *conn.Conn, cause error) error {
 	if owner == nil {
 		return nil
 	}
@@ -738,14 +757,14 @@ func (l *EventLoop) closeConnection(owner *connstate.State, cause error) error {
 		_, _ = owner.Flush(l.opt.Connection.WriteBudget)
 	}
 	owner.CloseDirect()
-	handle := l.fdHandles[fd]
+	handle := l.fds[fd]
 	h := l.handlers[fd]
 	delete(l.connections, fd)
 	delete(l.owners, fd)
 	delete(l.conns, owner.ID())
 	delete(l.attachments, fd)
 	delete(l.handlers, fd)
-	delete(l.fdHandles, fd)
+	delete(l.fds, fd)
 	var err error
 	if l.poller != nil {
 		err = l.poller.Delete(fd)
@@ -755,7 +774,7 @@ func (l *EventLoop) closeConnection(owner *connstate.State, cause error) error {
 		closeErr = handle.Close()
 	}
 	if h != nil {
-		h.OnClose(owner.Ref(), cause)
+		h.OnClose(owner.Handle(), cause)
 	}
 	if err != nil {
 		return err
@@ -778,12 +797,12 @@ func (l *EventLoop) cleanup() {
 		delete(l.conns, owner.ID())
 		delete(l.attachments, fd)
 		delete(l.handlers, fd)
-		delete(l.fdHandles, fd)
+		delete(l.fds, fd)
 	}
 	// Tear down any in-flight connects.
-	for fd, ctx := range l.connectCtxs {
+	for fd, ctx := range l.connects {
 		ctx.settled = true
-		delete(l.connectCtxs, fd)
+		delete(l.connects, fd)
 		delete(l.attachments, fd)
 		if l.poller != nil {
 			_ = l.poller.Delete(fd)
@@ -795,11 +814,11 @@ func (l *EventLoop) cleanup() {
 		}
 	}
 	for fd := range l.connections {
-		handle := l.fdHandles[fd]
+		handle := l.fds[fd]
 		delete(l.connections, fd)
 		delete(l.attachments, fd)
 		delete(l.handlers, fd)
-		delete(l.fdHandles, fd)
+		delete(l.fds, fd)
 		if l.poller != nil {
 			_ = l.poller.Delete(fd)
 		}

@@ -18,11 +18,11 @@ import (
 	"gopoll/network/reactor"
 )
 
-// State describes the NetworkModule lifecycle state.
-type State uint8
+// Conn describes the NetworkModule lifecycle state.
+type Conn uint8
 
 const (
-	StateNew State = iota
+	StateNew Conn = iota
 	StateInited
 	StateRunning
 	StateDraining
@@ -38,7 +38,7 @@ type NetworkModule struct {
 	handler handler.Handler
 
 	mu    sync.Mutex
-	state State
+	state Conn
 	r     *reactor.Reactor
 	addr  net.Addr
 }
@@ -147,8 +147,8 @@ func (m *NetworkModule) Addr() net.Addr {
 	return m.addr
 }
 
-// State returns the current lifecycle state.
-func (m *NetworkModule) State() State {
+// Conn returns the current lifecycle state.
+func (m *NetworkModule) Conn() Conn {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.state

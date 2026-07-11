@@ -3,7 +3,7 @@
 // Package api is the stable public facade for the gopoll network library. It
 // exposes a small, versioned surface (NewModule, Listen, Dial, Shutdown, Wait)
 // backed by the NetworkModule lifecycle container, so applications do not
-// depend on the internal reactor/eventloop/connstate packages directly.
+// depend on the internal reactor/eventloop/conn packages directly.
 package api
 
 import (

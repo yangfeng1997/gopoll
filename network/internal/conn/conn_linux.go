@@ -1,6 +1,6 @@
 //go:build linux && amd64
 
-package connstate
+package conn
 
 import (
 	"errors"
@@ -20,14 +20,14 @@ import (
 	"gopoll/network/timer"
 )
 
-// Callbacks is installed by the owning EventLoop. State invokes these callbacks
+// Callbacks is installed by the owning EventLoop. Conn invokes these callbacks
 // only from its owner path, except Submit which is the external gateway.
 type Callbacks struct {
 	Submit       func(func()) error
-	EnableWrite  func(*State) error
-	DisableWrite func(*State) error
-	EnableRead   func(*State) error
-	DisableRead  func(*State) error
+	EnableWrite  func(*Conn) error
+	DisableWrite func(*Conn) error
+	ResumeRead   func(*Conn) error
+	PauseRead  func(*Conn) error
 	// OnPendingDelta reports a change in this connection's pending bytes so the
 	// owning loop can maintain its aggregate load counter for load-aware
 	// scheduling. May be nil.
@@ -35,26 +35,26 @@ type Callbacks struct {
 	// ScheduleTimer arms a one-shot timer on the owning loop's TimingWheel and
 	// returns the entry (cancellable). May be nil when no connection timers are
 	// configured.
-	ScheduleTimer func(*State, uint64, timer.Callback) *timer.Entry
-	Close        func(*State, error) error
+	ScheduleTimer func(*Conn, uint64, timer.Callback) *timer.Entry
+	Close        func(*Conn, error) error
 }
 
-// Ref is the value delivered to application handlers. Its physical
+// Handle is the value delivered to application handlers. Its physical
 // representation contains only immutable identity metadata used to route
 // commands back to the owning EventLoop. It has no pointer, interface,
 // function, fd, codec, buffer, owner handle, or owner operation.
-type Ref struct {
+type Handle struct {
 	loopID     uint64
 	id         connection.ID
 	generation connection.Generation
 	role       connection.Role
 }
 
-func (r Ref) ID() connection.ID                 { return r.id }
-func (r Ref) Generation() connection.Generation { return r.generation }
-func (r Ref) Role() connection.Role             { return r.role }
+func (r Handle) ID() connection.ID                 { return r.id }
+func (r Handle) Generation() connection.Generation { return r.generation }
+func (r Handle) Role() connection.Role             { return r.role }
 
-func (r Ref) PendingBytes() int {
+func (r Handle) PendingBytes() int {
 	pending := loadPending(r.loopID, r.id)
 	if pending == nil {
 		return 0
@@ -62,19 +62,34 @@ func (r Ref) PendingBytes() int {
 	return int(pending.Load())
 }
 
-func (r Ref) WritePacket(cmd packet.CmdID, payload []byte) error {
+func (r Handle) WritePacket(cmd packet.CmdID, payload []byte) error {
 	owned := append([]byte(nil), payload...)
-	return submitConn(r.loopID, r.id, r.generation, func(s *State) {
-		if err := s.WritePacketDirect(cmd, owned); err != nil && s.ops.Close != nil {
-			_ = s.ops.Close(s, err)
+	return submitConn(r.loopID, r.id, r.generation, func(s *Conn) {
+		if err := s.WritePacketDirect(cmd, owned); err != nil && s.loop.Close != nil {
+			_ = s.loop.Close(s, err)
 		}
 	})
 }
 
-func (r Ref) Close() error {
-	return submitConn(r.loopID, r.id, r.generation, func(s *State) {
-		if s.closeRequested.CompareAndSwap(false, true) && s.ops.Close != nil {
-			_ = s.ops.Close(s, nil)
+// WriteDirect performs an inline write when the calling handler is on the
+// owning loop (activeConn matches this Handle). It falls back to the async
+// WritePacket path when called from any other context. No payload copy is done
+// on the inline path — the handler must ensure the payload remains valid until
+// WriteDirect returns (which it does, as OnPacket's PacketView is alive for the
+// handler's duration).
+func (r Handle) WriteDirect(cmd packet.CmdID, payload []byte) error {
+	if owner := activeConn.Load(); owner != nil &&
+		owner.ID() == r.id &&
+		owner.Generation() == r.generation {
+		return owner.WritePacketDirect(cmd, payload)
+	}
+	return r.WritePacket(cmd, payload)
+}
+
+func (r Handle) Close() error {
+	return submitConn(r.loopID, r.id, r.generation, func(s *Conn) {
+		if s.closeRequested.CompareAndSwap(false, true) && s.loop.Close != nil {
+			_ = s.loop.Close(s, nil)
 		}
 	})
 }
@@ -82,44 +97,63 @@ func (r Ref) Close() error {
 // DrainClose requests a graceful close: stop reading, flush pending writes, then
 // close. It routes through the owning loop like Close; the owning loop's close
 // path observes the drain flag and flushes before releasing resources.
-func (r Ref) DrainClose(timeout time.Duration) error {
-	return submitConn(r.loopID, r.id, r.generation, func(s *State) {
+func (r Handle) DrainClose(timeout time.Duration) error {
+	return submitConn(r.loopID, r.id, r.generation, func(s *Conn) {
 		if !s.closeRequested.CompareAndSwap(false, true) {
 			return
 		}
 		s.drainRequested.Store(true)
-		if s.ops.Close != nil {
-			_ = s.ops.Close(s, nil)
+		if s.loop.Close != nil {
+			_ = s.loop.Close(s, nil)
 		}
 	})
 }
 
 // DrainRequested reports whether the owning loop should flush pending writes
 // before closing.
-func (s *State) DrainRequested() bool { return s.drainRequested.Load() }
+func (s *Conn) DrainRequested() bool { return s.drainRequested.Load() }
 
-// State is the complete owner-only connection state. It never crosses the
-// internal package boundary and is never stored inside Ref.
-type State struct {
+// concreteCodecFor returns a typed *LengthFieldCodec if c is the default
+// codec, otherwise nil so hot-path callers fall back to the Codec interface.
+func concreteCodecFor(c codec.Codec) *codec.LengthFieldCodec {
+	if lfc, ok := c.(*codec.LengthFieldCodec); ok {
+		return lfc
+	}
+	return nil
+}
+
+// Conn is the complete owner-only connection state. It never crosses the
+// internal package boundary and is never stored inside Handle.
+type Conn struct {
 	fd         int
 	loopID     uint64
 	id         connection.ID
 	generation connection.Generation
 	role       connection.Role
 	codec      codec.Codec
-	inbound    buffer.InboundBuffer
+	// concreteCodec is a typed shortcut to the codec when it is a
+	// *LengthFieldCodec (the default). Hot-path Decode/EncodeTo calls use
+	// this concrete method — no interface dispatching — falling back to the
+	// codec.Codec interface for custom (non-length-field) codecs.
+	concreteCodec *codec.LengthFieldCodec
+	inbound       buffer.InboundBuffer
 	outbound   buffer.OutboundBuffer
 	watermark  backpressure.Watermark
 	lowWater   int
-	ops        Callbacks
-	ref        Ref
+	loop        Callbacks
+	handle        Handle
 
 	closed         atomic.Bool
 	closeRequested atomic.Bool
 	drainRequested atomic.Bool
 	pendingBytes   atomic.Int64
-	writeEnabled   bool
-	readDisabled   bool
+	writeArmed   bool
+	readPaused   bool
+
+	// scratch is a per-connection reusable encode buffer. The owning loop encodes
+	// a frame into it via EncodeInto, then writes it with writeNonblocking. It
+	// grows once and is reused, so the steady-state encode path is zero-alloc.
+	scratch []byte
 
 	// Timer state (owner-only). Tick values are in TimingWheel ticks; the owning
 	// loop supplies the current tick via nowTick.
@@ -134,9 +168,9 @@ type State struct {
 	writeTimer      *timer.Entry
 }
 
-// NewState is an internal factory for owner state and its public facade.
-// PublishPending must be called only after poller registration succeeds.
-func NewState(fd int, loopID uint64, id connection.ID, gen connection.Generation, role connection.Role, ops Callbacks, c codec.Codec, opt option.NetworkOption) *State {
+// New is an internal factory for a Conn and its Handle. Publish must be
+// called only after poller registration succeeds.
+func New(fd int, loopID uint64, id connection.ID, gen connection.Generation, role connection.Role, cb Callbacks, c codec.Codec, opt option.NetworkOption) *Conn {
 	opt = opt.Normalize()
 	tickNanos := opt.Timer.Tick.Nanoseconds()
 	if tickNanos <= 0 {
@@ -152,40 +186,41 @@ func NewState(fd int, loopID uint64, id connection.ID, gen connection.Generation
 		}
 		return n
 	}
-	s := &State{
+	s := &Conn{
 		fd:            fd,
 		loopID:        loopID,
 		id:            id,
 		generation:    gen,
 		role:          role,
 		codec:         c,
-		inbound:       buffer.NewInboundBuffer(opt.Buffer.ReadBufferSize),
-		outbound:      buffer.NewOutboundBuffer(opt.Buffer.WriteBufferSize),
+		concreteCodec: concreteCodecFor(c),
+		inbound:       buffer.NewInbound(opt.Buffer.ReadBufferSize),
+		outbound:      buffer.NewOutbound(opt.Buffer.WriteBufferSize),
 		watermark:     backpressure.NewWatermark(opt.Backpressure.ConnHighWatermark, opt.Backpressure.ConnHardLimit),
 		lowWater:      opt.Backpressure.ConnLowWatermark,
-		ops:           ops,
+		loop:          cb,
 		idleTimeout:   durToTicks(opt.Connection.IdleTimeout),
 		heartbeatEvery: durToTicks(opt.Connection.HeartbeatInterval),
 		writeTimeout:  durToTicks(opt.Connection.WriteTimeout),
 	}
-	s.ref = Ref{loopID: loopID, id: id, generation: gen, role: role}
+	s.handle = Handle{loopID: loopID, id: id, generation: gen, role: role}
 	return s
 }
 
-func (s *State) FD() int                           { return s.fd }
-func (s *State) ID() connection.ID                 { return s.id }
-func (s *State) Generation() connection.Generation { return s.generation }
-func (s *State) Ref() handler.Connection           { return s.ref }
-func (s *State) IsClosed() bool                    { return s.closed.Load() }
-func (s *State) PendingBytes() int                 { return int(s.pendingBytes.Load()) }
-func (s *State) WriteEnabled() bool                { return s.writeEnabled }
+func (s *Conn) FD() int                           { return s.fd }
+func (s *Conn) ID() connection.ID                 { return s.id }
+func (s *Conn) Generation() connection.Generation { return s.generation }
+func (s *Conn) Handle() handler.Connection        { return s.handle }
+func (s *Conn) IsClosed() bool                    { return s.closed.Load() }
+func (s *Conn) PendingBytes() int                 { return int(s.pendingBytes.Load()) }
+func (s *Conn) WriteArmed() bool                  { return s.writeArmed }
 
-// PublishPending makes PendingBytes snapshots visible after poller registration.
-func (s *State) PublishPending() {
+// Publish makes PendingBytes snapshots visible after poller registration.
+func (s *Conn) Publish() {
 	storePending(s.loopID, s.id, &s.pendingBytes)
 }
 
-func (s *State) CloseDirect() bool {
+func (s *Conn) CloseDirect() bool {
 	if !s.closed.CompareAndSwap(false, true) {
 		return false
 	}
@@ -197,8 +232,8 @@ func (s *State) CloseDirect() bool {
 }
 
 // cancelTimers cancels all armed connection timers. Owner-only.
-func (s *State) cancelTimers() {
-	if s.ops.ScheduleTimer == nil && s.nowTick == nil {
+func (s *Conn) cancelTimers() {
+	if s.loop.ScheduleTimer == nil && s.nowTick == nil {
 		return
 	}
 	// The owning loop's wheel.Cancel is reachable via a nil-safe path: timers
@@ -219,22 +254,27 @@ func (s *State) cancelTimers() {
 	}
 }
 
-func (s *State) appendOutbound(p []byte) {
+func (s *Conn) appendOutbound(p []byte) {
 	s.outbound.Append(p)
-	s.pendingBytes.Add(int64(len(p)))
-	if s.ops.OnPendingDelta != nil {
-		s.ops.OnPendingDelta(int64(len(p)))
+	s.applyWrite(len(p))
+}
+
+// applyWrite accounts for n newly-buffered outbound bytes: pending counters,
+// write-tick bookkeeping, and conn-level read-pause when crossing the high
+// watermark. Used by both appendOutbound (legacy copy path) and the direct
+// encode-into-outbound path in WritePacketDirect.
+func (s *Conn) applyWrite(n int) {
+	s.pendingBytes.Add(int64(n))
+	if s.loop.OnPendingDelta != nil {
+		s.loop.OnPendingDelta(int64(n))
 	}
 	s.touchWrite()
-	// Conn-level backpressure: crossing the high watermark while draining cannot
-	// keep up pauses read interest so a fast producer does not overwhelm a slow
-	// consumer. The low watermark (restored in consumeOutbound) resumes reads.
-	if !s.readDisabled && s.watermark.High > 0 && s.PendingBytes() > s.watermark.High {
+	if !s.readPaused && s.watermark.High > 0 && s.PendingBytes() > s.watermark.High {
 		_ = s.disableRead()
 	}
 }
 
-func (s *State) consumeOutbound(n int) {
+func (s *Conn) consumeOutbound(n int) {
 	if n <= 0 {
 		return
 	}
@@ -243,43 +283,43 @@ func (s *State) consumeOutbound(n int) {
 	}
 	s.outbound.Consume(n)
 	s.pendingBytes.Add(-int64(n))
-	if s.ops.OnPendingDelta != nil {
-		s.ops.OnPendingDelta(-int64(n))
+	if s.loop.OnPendingDelta != nil {
+		s.loop.OnPendingDelta(-int64(n))
 	}
 	// Resume reads once pending drains below the low watermark.
-	if s.readDisabled && s.lowWater > 0 && s.PendingBytes() <= s.lowWater {
+	if s.readPaused && s.lowWater > 0 && s.PendingBytes() <= s.lowWater {
 		_ = s.enableRead()
 	}
 }
 
-func (s *State) disableRead() error {
-	if s.ops.DisableRead == nil {
+func (s *Conn) disableRead() error {
+	if s.loop.PauseRead == nil {
 		return nil
 	}
-	if err := s.ops.DisableRead(s); err != nil {
+	if err := s.loop.PauseRead(s); err != nil {
 		return err
 	}
-	s.readDisabled = true
+	s.readPaused = true
 	return nil
 }
 
-func (s *State) enableRead() error {
-	if s.ops.EnableRead == nil {
+func (s *Conn) enableRead() error {
+	if s.loop.ResumeRead == nil {
 		return nil
 	}
-	if err := s.ops.EnableRead(s); err != nil {
+	if err := s.loop.ResumeRead(s); err != nil {
 		return err
 	}
-	s.readDisabled = false
+	s.readPaused = false
 	return nil
 }
 
-// ReadDisabled reports whether reads are currently paused due to outbound
+// ReadPaused reports whether reads are currently paused due to outbound
 // backpressure. It is owner-path state.
-func (s *State) ReadDisabled() bool { return s.readDisabled }
+func (s *Conn) ReadPaused() bool { return s.readPaused }
 
 // touchRead records the latest read activity tick for idle-timeout accounting.
-func (s *State) touchRead() {
+func (s *Conn) touchRead() {
 	if s.nowTick != nil {
 		s.lastReadTick = s.nowTick()
 	}
@@ -287,7 +327,7 @@ func (s *State) touchRead() {
 
 // touchWrite records the latest write activity tick for write-timeout
 // accounting.
-func (s *State) touchWrite() {
+func (s *Conn) touchWrite() {
 	if s.nowTick != nil {
 		s.lastWriteTick = s.nowTick()
 	}
@@ -296,7 +336,7 @@ func (s *State) touchWrite() {
 // StartTimers arms the idle/heartbeat/write timers using the owning loop's
 // TimingWheel. It must be called on the owning loop after registration. The
 // loop provides nowTick (current wheel tick) and schedule (wheel.After).
-func (s *State) StartTimers(nowTick func() uint64, schedule func(uint64, timer.Callback) *timer.Entry) {
+func (s *Conn) StartTimers(nowTick func() uint64, schedule func(uint64, timer.Callback) *timer.Entry) {
 	s.nowTick = nowTick
 	if nowTick != nil {
 		s.lastReadTick = nowTick()
@@ -313,13 +353,13 @@ func (s *State) StartTimers(nowTick func() uint64, schedule func(uint64, timer.C
 	}
 }
 
-func (s *State) checkIdle() {
+func (s *Conn) checkIdle() {
 	if s.closed.Load() || s.nowTick == nil {
 		return
 	}
 	now := s.nowTick()
 	if now-s.lastReadTick >= s.idleTimeout {
-		_ = s.ops.Close(s, unix.Errno(unix.ETIMEDOUT))
+		_ = s.loop.Close(s, unix.Errno(unix.ETIMEDOUT))
 		return
 	}
 	// Reschedule for the remaining idle window.
@@ -327,67 +367,81 @@ func (s *State) checkIdle() {
 	if next == 0 {
 		next = 1
 	}
-	s.idleTimer = s.ops.ScheduleTimer(s, next, s.checkIdle)
+	s.idleTimer = s.loop.ScheduleTimer(s, next, s.checkIdle)
 }
 
-func (s *State) fireHeartbeat() {
+func (s *Conn) fireHeartbeat() {
 	if s.closed.Load() {
 		return
 	}
 	// Heartbeat sends a no-op keepalive frame so the peer sees traffic; reschedules.
 	_ = s.WritePacketDirect(0, nil)
-	if s.heartbeatEvery > 0 && s.ops.ScheduleTimer != nil {
-		s.heartbeatTimer = s.ops.ScheduleTimer(s, s.heartbeatEvery, s.fireHeartbeat)
+	if s.heartbeatEvery > 0 && s.loop.ScheduleTimer != nil {
+		s.heartbeatTimer = s.loop.ScheduleTimer(s, s.heartbeatEvery, s.fireHeartbeat)
 	}
 }
 
-func (s *State) checkWriteTimeout() {
+func (s *Conn) checkWriteTimeout() {
 	if s.closed.Load() || s.nowTick == nil {
 		return
 	}
 	now := s.nowTick()
 	if s.outbound.Empty() {
 		// No pending writes; reschedule and wait for the next enqueue to reset.
-		if s.ops.ScheduleTimer != nil {
-			s.writeTimer = s.ops.ScheduleTimer(s, s.writeTimeout, s.checkWriteTimeout)
+		if s.loop.ScheduleTimer != nil {
+			s.writeTimer = s.loop.ScheduleTimer(s, s.writeTimeout, s.checkWriteTimeout)
 		}
 		return
 	}
 	if now-s.lastWriteTick >= s.writeTimeout {
 		// Flush a final attempt, then close.
 		_, _ = s.Flush(256 * 1024)
-		_ = s.ops.Close(s, unix.Errno(unix.ETIMEDOUT))
+		_ = s.loop.Close(s, unix.Errno(unix.ETIMEDOUT))
 		return
 	}
 	next := s.writeTimeout - (now - s.lastWriteTick)
 	if next == 0 {
 		next = 1
 	}
-	if s.ops.ScheduleTimer != nil {
-		s.writeTimer = s.ops.ScheduleTimer(s, next, s.checkWriteTimeout)
+	if s.loop.ScheduleTimer != nil {
+		s.writeTimer = s.loop.ScheduleTimer(s, next, s.checkWriteTimeout)
 	}
 }
 
-func (s *State) WritePacketDirect(cmd packet.CmdID, payload []byte) error {
+func (s *Conn) WritePacketDirect(cmd packet.CmdID, payload []byte) error {
 	if s.closed.Load() || s.closeRequested.Load() {
 		return neterr.ErrClosed
 	}
-	encoded, err := s.codec.Encode(cmd, payload)
-	if err != nil {
-		return err
+	var encodedLen int
+	if s.concreteCodec != nil {
+		encodedLen = s.concreteCodec.EncodedLen(len(payload))
+	} else {
+		encodedLen = s.codec.EncodedLen(len(payload))
 	}
+	// Pre-encode hard-limit check: reject before doing any work so no rollback
+	// of a partially-encoded frame is needed.
+	if s.watermark.Check(s.PendingBytes()+encodedLen) == backpressure.HardLimitExceeded {
+		return neterr.ErrClosed
+	}
+	// Encode into reusable scratch. EncodeTo is a concrete method call
+	// (no interface boxing) — it grows scratch once, then reuses it.
+	if s.concreteCodec != nil {
+		_ = s.concreteCodec.EncodeTo(&s.scratch, cmd, payload)
+	} else {
+		_ = s.codec.EncodeTo(&s.scratch, cmd, payload)
+	}
+	encoded := s.scratch[:encodedLen]
 	if !s.outbound.Empty() {
-		if s.watermark.Check(s.PendingBytes()+len(encoded)) == backpressure.HardLimitExceeded {
-			return neterr.ErrClosed
-		}
+		// Prior pending data: this frame queues behind it.
 		s.appendOutbound(encoded)
 		return s.ensureWriteInterest()
 	}
+	// Outbound was empty: direct-write the scratch buffer to the fd.
 	n, err := writeNonblocking(s.fd, encoded)
 	if err != nil {
 		return err
 	}
-	if n < len(encoded) {
+	if n < encodedLen {
 		tail := encoded[n:]
 		if s.watermark.Check(len(tail)) == backpressure.HardLimitExceeded {
 			return neterr.ErrClosed
@@ -398,7 +452,8 @@ func (s *State) WritePacketDirect(cmd packet.CmdID, payload []byte) error {
 	return nil
 }
 
-func (s *State) Flush(maxBytes int) (bool, error) {
+
+func (s *Conn) Flush(maxBytes int) (bool, error) {
 	if maxBytes <= 0 {
 		maxBytes = 256 * 1024
 	}
@@ -428,29 +483,29 @@ func (s *State) Flush(maxBytes int) (bool, error) {
 		s.consumeOutbound(n)
 		written += n
 	}
-	if s.writeEnabled {
-		if s.ops.DisableWrite == nil {
+	if s.writeArmed {
+		if s.loop.DisableWrite == nil {
 			return false, neterr.ErrClosed
 		}
-		if err := s.ops.DisableWrite(s); err != nil {
+		if err := s.loop.DisableWrite(s); err != nil {
 			return false, err
 		}
-		s.writeEnabled = false
+		s.writeArmed = false
 	}
 	return false, nil
 }
 
-func (s *State) ensureWriteInterest() error {
-	if s.writeEnabled {
+func (s *Conn) ensureWriteInterest() error {
+	if s.writeArmed {
 		return nil
 	}
-	if s.ops.EnableWrite == nil {
+	if s.loop.EnableWrite == nil {
 		return neterr.ErrClosed
 	}
-	if err := s.ops.EnableWrite(s); err != nil {
+	if err := s.loop.EnableWrite(s); err != nil {
 		return err
 	}
-	s.writeEnabled = true
+	s.writeArmed = true
 	return nil
 }
 
@@ -497,7 +552,14 @@ func writevNonblocking(fd int, slices [][]byte) (int, error) {
 	}
 }
 
-func (s *State) ReadAndDispatch(h handler.Handler, scratch []byte, budgetBytes, maxPackets int, edge bool) (bool, error) {
+func (s *Conn) decodeFast(in []byte) (codec.DecodeResult, error) {
+	if s.concreteCodec != nil {
+		return s.concreteCodec.Decode(in)
+	}
+	return s.codec.Decode(in)
+}
+
+func (s *Conn) ReadAndDispatch(h handler.Handler, scratch []byte, budgetBytes, maxPackets int, edge bool) (bool, error) {
 	if budgetBytes <= 0 {
 		budgetBytes = len(scratch)
 	}
@@ -506,15 +568,16 @@ func (s *State) ReadAndDispatch(h handler.Handler, scratch []byte, budgetBytes, 
 	}
 	readBytes, packets := 0, 0
 	for {
+		// Phase 1: drain buffered leftover from the inbound buffer.
 		for packets < maxPackets {
-			res, err := s.codec.Decode(s.inbound.Bytes())
+			res, err := s.decodeFast(s.inbound.Bytes())
 			if err != nil {
 				return false, err
 			}
 			if !res.Ready {
 				break
 			}
-			h.OnPacket(s.ref, res.Packet)
+			h.OnPacket(s.handle, res.Packet)
 			s.inbound.Consume(res.Consumed)
 			packets++
 			if s.closeRequested.Load() || s.closed.Load() {
@@ -525,7 +588,7 @@ func (s *State) ReadAndDispatch(h handler.Handler, scratch []byte, budgetBytes, 
 			if edge {
 				return true, nil
 			}
-			res, err := s.codec.Decode(s.inbound.Bytes())
+			res, err := s.decodeFast(s.inbound.Bytes())
 			return res.Ready, err
 		}
 		if readBytes >= budgetBytes {
@@ -537,9 +600,40 @@ func (s *State) ReadAndDispatch(h handler.Handler, scratch []byte, budgetBytes, 
 		}
 		n, err := unix.Read(s.fd, scratch[:readLimit])
 		if n > 0 {
-			s.inbound.Append(scratch[:n])
 			readBytes += n
 			s.touchRead()
+			// Zero-copy fast path: when the inbound buffer is empty (no
+			// partial frame from a prior read), decode directly from the
+			// scratch buffer; only leftover bytes are copied to inbound.
+			if len(s.inbound.Bytes()) == 0 {
+				data := scratch[:n]
+				for packets < maxPackets {
+					res, decErr := s.decodeFast(data)
+					if decErr != nil {
+						return false, decErr
+					}
+					if !res.Ready {
+						break
+					}
+					h.OnPacket(s.handle, res.Packet)
+					data = data[res.Consumed:]
+					packets++
+					if s.closeRequested.Load() || s.closed.Load() {
+						return false, nil
+					}
+					if len(data) == 0 {
+						break
+					}
+				}
+				if len(data) > 0 {
+					s.inbound.Append(data)
+				}
+			} else {
+				// Frame-spanning: inbound has a partial frame head; append
+				// the new data so a complete frame can be decoded next
+				// iteration.
+				s.inbound.Append(scratch[:n])
+			}
 		}
 		if err != nil {
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {

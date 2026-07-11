@@ -91,7 +91,7 @@ func startGopollEcho(b *testing.B, port int) *reactor.Reactor {
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:" + strconv.Itoa(port)
 	r := reactor.New(opt, handler.HandlerFunc(func(c handler.Connection, p packet.PacketView) {
-		_ = c.WritePacket(p.CmdID, p.Payload)
+		_ = c.WriteDirect(p.CmdID, p.Payload)
 	}))
 	if _, err := r.Listen(); err != nil {
 		b.Fatalf("gopoll Listen: %v", err)

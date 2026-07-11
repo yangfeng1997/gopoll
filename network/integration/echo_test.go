@@ -728,7 +728,7 @@ func TestDrainCloseFlushesPending(t *testing.T) {
 	opt.Listener.Address = "127.0.0.1:0"
 	opened := make(chan handler.Connection, 1)
 	r := reactor.New(opt, handler.HandlerFunc(func(c handler.Connection, p packet.PacketView) {
-		// On the first packet, hold the ref so the test can DrainClose it.
+		// On the first packet, hold the handle so the test can DrainClose it.
 		select {
 		case opened <- c:
 		default:

@@ -24,6 +24,13 @@ type Connection interface {
 	// from within OnPacket running on the owning loop. Implementations must
 	// serialize concurrent writes so frames are never interleaved.
 	WritePacket(cmd packet.CmdID, payload []byte) error
+	// WriteDirect writes a frame inline, without submitting a task to the
+	// owning loop. It is only safe to call from within an OnPacket handler (the
+	// owning loop goroutine, during dispatch); for cross-goroutine writes, use
+	// WritePacket. WriteDirect performs no payload copy — the caller must ensure
+	// the payload is valid for the duration of the call (it is consumed before
+	// WriteDirect returns).
+	WriteDirect(cmd packet.CmdID, payload []byte) error
 	// Close shuts the connection down. It is safe to call from any goroutine
 	// and must be idempotent.
 	Close() error

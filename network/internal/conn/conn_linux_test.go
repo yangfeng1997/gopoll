@@ -1,6 +1,6 @@
 //go:build linux && amd64
 
-package connstate
+package conn
 
 import (
 	"bytes"
@@ -27,7 +27,7 @@ type queueOwner struct {
 	disabled     atomic.Int32
 	closed       atomic.Int32
 	readEnabled  atomic.Int32
-	readDisabled atomic.Int32
+	readPaused atomic.Int32
 	pending      atomic.Int64
 }
 
@@ -41,26 +41,26 @@ func (q *queueOwner) submit(fn func()) error {
 func (q *queueOwner) ops() Callbacks {
 	return Callbacks{
 		Submit: q.submit,
-		EnableWrite: func(*State) error {
+		EnableWrite: func(*Conn) error {
 			q.enabled.Add(1)
 			return nil
 		},
-		DisableWrite: func(*State) error {
+		DisableWrite: func(*Conn) error {
 			q.disabled.Add(1)
 			return nil
 		},
-		EnableRead: func(*State) error {
+		ResumeRead: func(*Conn) error {
 			q.readEnabled.Add(1)
 			return nil
 		},
-		DisableRead: func(*State) error {
-			q.readDisabled.Add(1)
+		PauseRead: func(*Conn) error {
+			q.readPaused.Add(1)
 			return nil
 		},
 		OnPendingDelta: func(d int64) {
 			q.pending.Add(d)
 		},
-		Close: func(s *State, _ error) error {
+		Close: func(s *Conn, _ error) error {
 			q.closed.Add(1)
 			s.CloseDirect()
 			return nil
@@ -73,27 +73,27 @@ type connRegKey struct {
 	id     connection.ID
 }
 
-var testRegistry sync.Map // connRegKey -> *State
+var testRegistry sync.Map // connRegKey -> *Conn
 
 func init() {
-	SetRouter(func(loopID uint64, id connection.ID, generation connection.Generation, task func(*State)) error {
+	SetRouter(func(loopID uint64, id connection.ID, generation connection.Generation, task func(*Conn)) error {
 		value, ok := testRegistry.Load(connRegKey{loopID: loopID, id: id})
 		if !ok {
 			return neterr.ErrClosed
 		}
-		s := value.(*State)
+		s := value.(*Conn)
 		if s.Generation() != generation {
 			return nil
 		}
-		return s.ops.Submit(func() { task(s) })
+		return s.loop.Submit(func() { task(s) })
 	})
 }
 
-func newState(t *testing.T, fd int, q *queueOwner) *State {
+func newState(t *testing.T, fd int, q *queueOwner) *Conn {
 	t.Helper()
 	opt := option.DefaultNetworkOption().Normalize()
-	s := NewState(fd, 1, 11, 17, connection.RoleAccepted, q.ops(), codec.NewLengthFieldCodec(1024, 1024), opt)
-	s.PublishPending()
+	s := New(fd, 1, 11, 17, connection.RoleAccepted, q.ops(), codec.NewLengthFieldCodec(1024, 1024), opt)
+	s.Publish()
 	testRegistry.Store(connRegKey{loopID: 1, id: 11}, s)
 	return s
 }
@@ -112,16 +112,16 @@ func drainOne(t *testing.T, q *queueOwner) {
 }
 
 func TestRefPhysicalLayoutContainsOnlyIdentityScalars(t *testing.T) {
-	typ := reflect.TypeOf(Ref{})
+	typ := reflect.TypeOf(Handle{})
 	if typ.NumField() != 4 {
-		t.Fatalf("Ref fields = %d, want 4 identity scalars", typ.NumField())
+		t.Fatalf("Handle fields = %d, want 4 identity scalars", typ.NumField())
 	}
 	for i := 0; i < typ.NumField(); i++ {
 		field := typ.Field(i)
 		switch field.Type.Kind() {
 		case reflect.Uint8, reflect.Uint64:
 		default:
-			t.Fatalf("Ref field %s has unsafe kind %s", field.Name, field.Type.Kind())
+			t.Fatalf("Handle field %s has unsafe kind %s", field.Name, field.Type.Kind())
 		}
 	}
 	for _, forbidden := range []reflect.Kind{
@@ -130,7 +130,7 @@ func TestRefPhysicalLayoutContainsOnlyIdentityScalars(t *testing.T) {
 	} {
 		for i := 0; i < typ.NumField(); i++ {
 			if typ.Field(i).Type.Kind() == forbidden {
-				t.Fatalf("Ref contains forbidden field kind %s", forbidden)
+				t.Fatalf("Handle contains forbidden field kind %s", forbidden)
 			}
 		}
 	}
@@ -145,12 +145,12 @@ func TestRefMetadataAndAsyncWriteClose(t *testing.T) {
 	defer unix.Close(fds[1])
 	q := &queueOwner{}
 	s := newState(t, fds[0], q)
-	ref := s.Ref()
-	if ref.ID() != connection.ID(11) || ref.Generation() != connection.Generation(17) || ref.Role() != connection.RoleAccepted {
-		t.Fatalf("metadata = %d/%d/%d", ref.ID(), ref.Generation(), ref.Role())
+	handle := s.Handle()
+	if handle.ID() != connection.ID(11) || handle.Generation() != connection.Generation(17) || handle.Role() != connection.RoleAccepted {
+		t.Fatalf("metadata = %d/%d/%d", handle.ID(), handle.Generation(), handle.Role())
 	}
 	payload := []byte("before")
-	if err := ref.WritePacket(7, payload); err != nil {
+	if err := handle.WritePacket(7, payload); err != nil {
 		t.Fatalf("WritePacket: %v", err)
 	}
 	copy(payload, "after!")
@@ -164,7 +164,7 @@ func TestRefMetadataAndAsyncWriteClose(t *testing.T) {
 	if err != nil || !bytes.Contains(buf[:n], []byte("before")) {
 		t.Fatalf("owner write = %d/%v/%q", n, err, buf[:max(n, 0)])
 	}
-	if err := ref.Close(); err != nil {
+	if err := handle.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if s.IsClosed() {
@@ -177,7 +177,7 @@ func TestRefMetadataAndAsyncWriteClose(t *testing.T) {
 	// After close, WritePacket still routes to the owning loop (submit
 	// succeeds) but the queued task observes closed state and silently
 	// no-ops instead of returning ErrClosed synchronously.
-	if err := ref.WritePacket(8, nil); err != nil {
+	if err := handle.WritePacket(8, nil); err != nil {
 		t.Fatalf("WritePacket after close should submit successfully, got %v", err)
 	}
 	drainOne(t, q)
@@ -187,11 +187,11 @@ func TestRefPendingBytesSnapshot(t *testing.T) {
 	q := &queueOwner{}
 	s := newState(t, -1, q)
 	s.appendOutbound([]byte("pending"))
-	if got := s.Ref().PendingBytes(); got != 7 {
+	if got := s.Handle().PendingBytes(); got != 7 {
 		t.Fatalf("PendingBytes = %d, want 7", got)
 	}
 	s.CloseDirect()
-	if got := s.Ref().PendingBytes(); got != 0 {
+	if got := s.Handle().PendingBytes(); got != 0 {
 		t.Fatalf("closed PendingBytes = %d, want 0", got)
 	}
 }
@@ -218,7 +218,7 @@ func TestWriteNonblockingEAGAINNoPanic(t *testing.T) {
 		t.Fatalf("SetsockoptInt SNDBUF: %v", err)
 	}
 
-	// Saturate the send buffer directly until EAGAIN, so State's own direct
+	// Saturate the send buffer directly until EAGAIN, so Conn's own direct
 	// write attempt below is guaranteed to observe a fully-full buffer.
 	filler := make([]byte, 4096)
 	for {
@@ -300,7 +300,7 @@ func TestFlushWritevBatchesMultipleFrames(t *testing.T) {
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.Buffer.WriteBufferSize = 4
 	q := &queueOwner{}
-	s := NewState(fds[0], 1, 11, 17, connection.RoleAccepted, q.ops(),
+	s := New(fds[0], 1, 11, 17, connection.RoleAccepted, q.ops(),
 		codec.NewLengthFieldCodec(opt.Buffer.MaxPacketSize, opt.Buffer.MaxFrameSize), opt)
 
 	frames := [][]byte{
@@ -332,30 +332,30 @@ func TestFlushWritevBatchesMultipleFrames(t *testing.T) {
 }
 
 // TestSlowConsumerHighToLowRecovery verifies the conn-level backpressure state
-// machine: appending bytes past the high watermark pauses reads (DisableRead),
-// and draining below the low watermark resumes reads (EnableRead).
+// machine: appending bytes past the high watermark pauses reads (PauseRead),
+// and draining below the low watermark resumes reads (ResumeRead).
 func TestSlowConsumerHighToLowRecovery(t *testing.T) {
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.Backpressure.ConnHighWatermark = 100
 	opt.Backpressure.ConnLowWatermark = 40
 	opt.Backpressure.ConnHardLimit = 1000
 	q := &queueOwner{}
-	s := NewState(-1, 1, 11, 17, connection.RoleAccepted, q.ops(),
+	s := New(-1, 1, 11, 17, connection.RoleAccepted, q.ops(),
 		codec.NewLengthFieldCodec(opt.Buffer.MaxPacketSize, opt.Buffer.MaxFrameSize), opt)
 
 	// Below high watermark: no read pause.
 	s.appendOutbound(make([]byte, 50))
-	if q.readDisabled.Load() != 0 {
-		t.Fatalf("readDisabled = %d before high watermark, want 0", q.readDisabled.Load())
+	if q.readPaused.Load() != 0 {
+		t.Fatalf("readPaused = %d before high watermark, want 0", q.readPaused.Load())
 	}
 
 	// Cross high watermark: reads must pause.
 	s.appendOutbound(make([]byte, 60))
-	if q.readDisabled.Load() != 1 {
-		t.Fatalf("readDisabled = %d after crossing high watermark, want 1", q.readDisabled.Load())
+	if q.readPaused.Load() != 1 {
+		t.Fatalf("readPaused = %d after crossing high watermark, want 1", q.readPaused.Load())
 	}
-	if !s.ReadDisabled() {
-		t.Fatal("ReadDisabled = false, want true while above high watermark")
+	if !s.ReadPaused() {
+		t.Fatal("ReadPaused = false, want true while above high watermark")
 	}
 
 	// Drain below low watermark: reads must resume.
@@ -363,8 +363,8 @@ func TestSlowConsumerHighToLowRecovery(t *testing.T) {
 	if q.readEnabled.Load() != 1 {
 		t.Fatalf("readEnabled = %d after draining below low watermark, want 1", q.readEnabled.Load())
 	}
-	if s.ReadDisabled() {
-		t.Fatal("ReadDisabled = true after resuming reads, want false")
+	if s.ReadPaused() {
+		t.Fatal("ReadPaused = true after resuming reads, want false")
 	}
 
 	// The loop-level pending counter must track deltas.
@@ -382,7 +382,7 @@ func TestHardLimitClosesSlowConn(t *testing.T) {
 	opt.Backpressure.ConnLowWatermark = 5
 	opt.Backpressure.ConnHardLimit = 20
 	q := &queueOwner{}
-	s := NewState(-1, 1, 11, 17, connection.RoleAccepted, q.ops(),
+	s := New(-1, 1, 11, 17, connection.RoleAccepted, q.ops(),
 		codec.NewLengthFieldCodec(opt.Buffer.MaxPacketSize, opt.Buffer.MaxFrameSize), opt)
 
 	// Fill the outbound so direct write is bypassed (outbound non-empty) and

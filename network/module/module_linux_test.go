@@ -23,15 +23,15 @@ func TestNetworkModuleLifecycle(t *testing.T) {
 	if err := m.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if got := m.State(); got != StateInited {
+	if got := m.Conn(); got != StateInited {
 		t.Fatalf("state after Init = %v, want StateInited", got)
 	}
 	addr, err := m.AfterInit()
 	if err != nil {
 		t.Fatalf("AfterInit: %v", err)
 	}
-	if m.State() != StateRunning {
-		t.Fatalf("state after AfterInit = %v, want StateRunning", m.State())
+	if m.Conn() != StateRunning {
+		t.Fatalf("state after AfterInit = %v, want StateRunning", m.Conn())
 	}
 	if addr == nil {
 		t.Fatal("addr = nil, want bound address")
@@ -59,8 +59,8 @@ func TestNetworkModuleLifecycle(t *testing.T) {
 	if err := m.Wait(); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	if m.State() != StateShutdown {
-		t.Fatalf("state after Shutdown = %v, want StateShutdown", m.State())
+	if m.Conn() != StateShutdown {
+		t.Fatalf("state after Shutdown = %v, want StateShutdown", m.Conn())
 	}
 	// Idempotent shutdown.
 	if err := m.Shutdown(); err != nil {
