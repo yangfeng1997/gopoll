@@ -13,7 +13,7 @@ import "gopoll/network/pool"
 // 未读部分（受 maxBytes 上限限制）用于 writev 收集
 type OutboundBuffer struct {
 	pool   *pool.BlockPool
-	blocks [][]byte // each block: len = unread bytes, cap = pool size
+	blocks [][]byte // 每个块：len = 未读字节数，cap = 池大小
 	total  int
 }
 

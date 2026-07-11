@@ -13,12 +13,12 @@ import (
 	"gopoll/network/option"
 )
 
-// connCmdPool reuses connCommand objects so SubmitConn pushes are
-// closure-free. Each command is returned to the pool after Run().
+// connCmdPool 复用 connCommand 对象，使 SubmitConn 推送为无闭包方式。
+// 每个命令在 Run() 后归还池中
 var connCmdPool = sync.Pool{New: func() any { return &connCommand{} }}
 
-// connCommand carries a connection task (lookup + invoke) into the owning
-// loop's task queue without a heap-allocated closure. It is pooled.
+// connCommand 将连接任务（查找+调用）携带到所属 loop 的任务队列中，
+// 无需堆分配闭包。它是池化的
 type connCommand struct {
 	loop *EventLoop
 	id   connection.ID
@@ -26,15 +26,14 @@ type connCommand struct {
 	task func(*conn.Conn)
 }
 
-// Run performs the identity-checked lookup and invokes the command. It then
-// returns itself to the pool so the backing memory is reused.
+// Run 执行身份校验查找并调用命令。然后将自身归还池中，以便底层内存复用
 func (c *connCommand) Run() {
 	owner := c.loop.lookupLocal(c.id, c.gen)
 	if owner == nil {
 		return
 	}
 	c.task(owner)
-	c.task = nil // release captured reference
+	c.task = nil // 释放捕获的引用
 	connCmdPool.Put(c)
 }
 
@@ -73,11 +72,9 @@ func NewGroup(opt option.NetworkOption) *EventLoopGroup {
 
 func (g *EventLoopGroup) Len() int { return len(g.loops) }
 
-// Pick selects an EventLoop for a new connection. It is load-aware: among the
-// configured loops it picks the one with the lowest aggregate pending write
-// bytes (a proxy for outbound pressure), breaking ties by round-robin so that
-// under no load connections still distribute evenly. A nil result means the
-// group has no loops.
+// Pick 为新连接选择一个 EventLoop。它是负载感知的：在配置的 loop 中，
+// 选择聚合待发送写入字节数最低的（发送压力的代理），平局时通过轮询打破，
+// 使无负载时连接仍然均匀分布。结果为 nil 表示该组没有 loop
 func (g *EventLoopGroup) Pick() *EventLoop {
 	if len(g.loops) == 0 {
 		return nil
@@ -95,8 +92,8 @@ func (g *EventLoopGroup) Pick() *EventLoop {
 	return best
 }
 
-// TotalPending returns the aggregate pending write bytes across all loops,
-// used for runtime-level backpressure admission.
+// TotalPending 返回所有 loop 的聚合待发送写入字节数，用于运行时级别的
+// 反压准入
 func (g *EventLoopGroup) TotalPending() int64 {
 	var total int64
 	for _, l := range g.loops {
@@ -112,10 +109,9 @@ func (g *EventLoopGroup) Submit(loopID int, fn func()) error {
 	return g.loops[loopID].Submit(fn)
 }
 
-// SubmitConn implements conn.ConnRouter, routing a connection command to
-// its owning loop and dropping it silently if the generation is stale. The
-// underlying loop.SubmitCmd path uses pooled connCommand objects to avoid
-// per-call closure allocation.
+// SubmitConn 实现 conn.ConnRouter，将连接命令路由到其所属 loop，
+// 如果 generation 已过期则静默丢弃。底层的 loop.SubmitCmd 路径使用
+// 池化的 connCommand 对象避免每次调用的闭包分配
 func (g *EventLoopGroup) SubmitConn(loopID uint64, id connection.ID, generation connection.Generation, task func(*conn.Conn)) error {
 	idx := int(loopID)
 	if idx < 0 || idx >= len(g.loops) {
@@ -173,7 +169,7 @@ func (g *EventLoopGroup) Start() error {
 	}
 	g.mu.Unlock()
 
-	// No Group lock is held while stopping or waiting on loop-owned resources.
+	// 在停止或等待 loop 拥有的资源时不持有 Group 锁
 	var rollbackErr error
 	for i := 0; i < started; i++ {
 		rollbackErr = errors.Join(rollbackErr, g.loops[i].Stop())
@@ -196,7 +192,7 @@ func (g *EventLoopGroup) Start() error {
 	return errors.Join(neterr.ErrClosed, rollbackErr)
 }
 
-// Stop initiates all loop stops and never waits for their goroutines.
+// Stop 发起所有 loop 的停止，且绝不等待它们的 goroutine
 func (g *EventLoopGroup) Stop() error {
 	g.mu.Lock()
 	switch g.state {

@@ -7,28 +7,26 @@ import (
 	"sync/atomic"
 )
 
-// Task is a unit of work executed by an EventLoop on its own goroutine.
+// Task 是由 EventLoop 在其自己的 goroutine 上执行的工作单元
 type Task func()
 
-// Runnable is a pooled, closure-free unit of work. Implementations use
-// sync.Pool to avoid per-command allocation; Run is invoked on the owning
-// loop goroutine.
+// Runnable 是一个池化的、无闭包的工作单元。实现使用 sync.Pool 避免
+// 每次命令的分配；Run 在所属 loop 的 goroutine 上被调用
 type Runnable interface {
 	Run()
 }
 
-// TaskQueue is an MPSC task queue: many goroutines may Push concurrently, while
-// exactly one consumer (the owning EventLoop goroutine) calls Drain. Drain must
-// not be called concurrently or reentrantly; violations panic.
+// TaskQueue 是 MPSC 任务队列：多个 goroutine 可以并发 Push，而恰好一个
+// 消费者（所属 EventLoop goroutine）调用 Drain。Drain 不得并发或重入调用；
+// 违反会 panic。
 //
-// Push reports the empty->non-empty transition so the EventLoop can coalesce
-// eventfd wakeups (only the first task that flips the queue from empty to
-// non-empty needs to wake the poller; subsequent pushes while the queue is
-// already non-empty are drained by the in-flight or next Wait iteration).
+// Push 报告空到非空的转换，以便 EventLoop 可以合并 eventfd 唤醒
+// （只有将队列从空翻转为非空的第一个任务需要唤醒 poller；队列已非空时
+// 的后续推送由进行中或下一次 Wait 迭代排空）。
 //
-// Drain extracts up to max tasks, releases the lock, then runs the tasks
-// outside the lock. Running tasks without holding the lock is required because
-// a task may itself Submit new work, which would otherwise deadlock.
+// Drain 提取最多 max 个任务，释放锁，然后在锁外运行任务。必须在
+// 不持有锁的情况下运行任务，因为任务本身可能 Submit 新工作，
+// 否则会导致死锁
 type TaskQueue struct {
 	mu   sync.Mutex
 	ring []Task
@@ -36,26 +34,25 @@ type TaskQueue struct {
 	tail int
 	size int
 
-	// cmdRing stores pooled Runnable commands in a separate ring so the common
-	// func() path is unchanged and hot Drain iteration is simple.
+	// cmdRing 在单独的环形缓冲区中存储池化的 Runnable 命令，使普通 func()
+	// 路径保持不变，且热 Drain 迭代保持简单
 	cmdRing  []Runnable
 	cmdHead  int
 	cmdTail  int
 	cmdSize  int
 
-	// batch is reusable scratch owned by the single consumer outside the lock.
-	// Reusing it avoids a per-Drain allocation at steady-state batch sizes.
+	// batch 是单个消费者在锁外拥有的可复用临时空间。
+	// 复用它在稳态批量大小下避免了每次 Drain 的分配
 	batch    []Task
 	cmdBatch []Runnable
 	draining atomic.Bool
 }
 
-// NewTaskQueue returns an empty TaskQueue.
+// NewTaskQueue 返回一个空的 TaskQueue
 func NewTaskQueue() *TaskQueue { return &TaskQueue{} }
 
-// Push appends t to the queue. It returns true when the queue transitioned
-// from empty to non-empty (the wakeup-coalescing signal); false otherwise.
-// Callers must not pass a nil t.
+// Push 将 t 追加到队列中。当队列从空转为非空时返回 true
+// （唤醒合并信号）；否则返回 false。调用方不得传入 nil t
 func (q *TaskQueue) Push(t Task) bool {
 	q.mu.Lock()
 	wasEmpty := q.size == 0 && q.cmdSize == 0
@@ -81,8 +78,8 @@ func (q *TaskQueue) Push(t Task) bool {
 	return wasEmpty
 }
 
-// PushCmd pushes a pooled Runnable command. Like Push, it returns the
-// empty-to-non-empty transition signal.
+// PushCmd 推送一个池化的 Runnable 命令。与 Push 类似，返回空到非空
+// 的转换信号
 func (q *TaskQueue) PushCmd(r Runnable) bool {
 	q.mu.Lock()
 	wasEmpty := q.size == 0 && q.cmdSize == 0
@@ -108,9 +105,9 @@ func (q *TaskQueue) PushCmd(r Runnable) bool {
 	return wasEmpty
 }
 
-// Drain pops and executes up to max tasks from both the func and Runnable
-// rings. If max <= 0 a default of 256 is used. Tasks are copied out under the
-// lock and run outside the lock so a running task may safely Push/PushCmd.
+// Drain 从 func 和 Runnable 两个环形缓冲区中弹出并执行最多 max 个任务。
+// 如果 max <= 0，则使用默认值 256。任务在锁内拷贝出来，在锁外运行，
+// 使运行中的任务可以安全地 Push/PushCmd
 func (q *TaskQueue) Drain(max int) (executed int, remaining bool) {
 	if !q.draining.CompareAndSwap(false, true) {
 		panic("eventloop: concurrent or reentrant TaskQueue.Drain")
@@ -132,7 +129,7 @@ func (q *TaskQueue) Drain(max int) (executed int, remaining bool) {
 		n = total
 	}
 
-	// Extract func() tasks.
+	// 提取 func() 任务
 	fnN := n
 	if fnN > q.size {
 		fnN = q.size
@@ -148,7 +145,7 @@ func (q *TaskQueue) Drain(max int) (executed int, remaining bool) {
 		q.size -= fnN
 	}
 
-	// Extract Runnable commands.
+	// 提取 Runnable 命令
 	cmdN := n - fnN
 	if cmdN > q.cmdSize {
 		cmdN = q.cmdSize

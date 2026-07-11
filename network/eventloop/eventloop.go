@@ -783,7 +783,7 @@ func (l *EventLoop) cleanup() {
 		// 不会丢弃已排队数据
 		_, _ = owner.Flush(l.opt.Connection.WriteBudget)
 		_ = l.closeConnection(owner, neterr.ErrClosed)
-		// Defensive removal guarantees progress if any owner state is inconsistent.
+		// 防御性删除确保在任何 owner 状态不一致时仍能推进
 		delete(l.connections, fd)
 		delete(l.owners, fd)
 		delete(l.conns, owner.ID())
@@ -791,7 +791,7 @@ func (l *EventLoop) cleanup() {
 		delete(l.handlers, fd)
 		delete(l.fds, fd)
 	}
-	// Tear down any in-flight connects.
+	// 拆除所有正在进行中的连接
 	for fd, ctx := range l.connects {
 		ctx.settled = true
 		delete(l.connects, fd)
@@ -800,7 +800,7 @@ func (l *EventLoop) cleanup() {
 			_ = l.poller.Delete(fd)
 		}
 		_ = ctx.handle.Close()
-		// Deliver a terminal error so the dial caller unblocks.
+		// 传递一个终止错误，使 dial 调用方解除阻塞
 		if ctx.onResult != nil {
 			ctx.onResult(nil, neterr.ErrClosed)
 		}
