@@ -1,0 +1,12 @@
+.claude/
+
+# Build and test artifacts
+bin/
+*.test
+*.out
+coverage.*
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
