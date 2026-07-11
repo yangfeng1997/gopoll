@@ -4,15 +4,13 @@ package buffer
 
 import "gopoll/network/pool"
 
-// OutboundBuffer is a connection-local queue of pending write bytes laid out as
-// a chain of fixed-capacity blocks backed by a pool. Each Append/Alloc fills
-// the current block and spills to a fresh one, so a sequence of frames naturally
-// produces multiple blocks that can be gathered into a single writev(2) call,
-// batching syscalls instead of issuing one per frame.
+// OutboundBuffer 是连接本地的待写字节队列，以池化固定容量的块链表形式组织。
+// 每次 Append/Alloc 都填充当前块，满了则溢出到新块，因此帧序列天然产生多个块，
+// 这些块可以被收集到单次 writev(2) 调用中，从而批量执行系统调用，避免
+// 每帧一次。
 //
-// The first block's unread portion is exposed via Bytes for single-write
-// fallback; PendingSlices exposes all unread portions (capped at maxBytes) for
-// writev gathering.
+// 第一个块的未读部分通过 Bytes 暴露用于单次写入回退；PendingSlices 暴露所有
+// 未读部分（受 maxBytes 上限限制）用于 writev 收集
 type OutboundBuffer struct {
 	pool   *pool.BlockPool
 	blocks [][]byte // each block: len = unread bytes, cap = pool size
@@ -29,9 +27,8 @@ func NewOutbound(capacity int) OutboundBuffer {
 
 func (b *OutboundBuffer) Pool() *pool.BlockPool { return b.pool }
 
-// lastWritable returns a pointer to the slice header of the last block,
-// allocating a fresh pooled block when the chain is empty or the last block is
-// full. The returned block has at least one byte of room.
+// lastWritable 返回最后一个块切片头的指针。当链为空或最后一个块已满时，
+// 分配一个新的池化块。返回的块至少有一个字节的空间
 func (b *OutboundBuffer) lastWritable() *[]byte {
 	if len(b.blocks) == 0 {
 		b.blocks = append(b.blocks, b.pool.Get())
@@ -45,7 +42,7 @@ func (b *OutboundBuffer) lastWritable() *[]byte {
 	return last
 }
 
-// Append copies p into the block chain, spilling to a new block as needed.
+// Append 将 p 拷贝到块链中，必要时溢出到新块
 func (b *OutboundBuffer) Append(p []byte) {
 	for len(p) > 0 {
 		last := b.lastWritable()
@@ -60,9 +57,8 @@ func (b *OutboundBuffer) Append(p []byte) {
 func (b *OutboundBuffer) Len() int     { return b.total }
 func (b *OutboundBuffer) Empty() bool { return b.total == 0 }
 
-// Bytes returns the first block's unread portion for single-write fallback. It
-// does NOT concatenate across blocks; use PendingSlices to gather all pending
-// bytes.
+// Bytes 返回第一个块的未读部分用于单次写入回退。它不会跨块拼接；
+// 使用 PendingSlices 收集所有待处理字节
 func (b *OutboundBuffer) Bytes() []byte {
 	for i := 0; i < len(b.blocks); i++ {
 		if len(b.blocks[i]) > 0 {
@@ -72,9 +68,8 @@ func (b *OutboundBuffer) Bytes() []byte {
 	return nil
 }
 
-// Consume drops n bytes from the front of the chain, fully releasing any block
-// that becomes empty back to the pool. n larger than the pending length
-// consumes everything.
+// Consume 从链前端丢弃 n 字节，将任何变空的块完全释放回池中。n 大于待处理
+// 长度时消费所有内容
 func (b *OutboundBuffer) Consume(n int) {
 	if n <= 0 {
 		return
@@ -96,8 +91,8 @@ func (b *OutboundBuffer) Consume(n int) {
 	if b.total < 0 {
 		b.total = 0
 	}
-	// Compact the header backing array when the consumed prefix has grown
-	// large, avoiding unbounded slice-header growth over long-lived bursts.
+	// 当已消费前缀过大时压缩头部底层数组，避免长时间突发流量导致切片头
+	// 无限制增长
 	if len(b.blocks) == 0 {
 		b.blocks = b.blocks[:0:0]
 	} else if cap(b.blocks) > 4*len(b.blocks) {
@@ -107,10 +102,10 @@ func (b *OutboundBuffer) Consume(n int) {
 	}
 }
 
-// PendingSlices returns up to maxBytes of unread bytes across the chain as
-// separate slices (one per non-empty block), capped at maxBytes. The returned
-// slices alias the buffer's blocks and are valid only until the next mutation
-// (Append/Alloc/Consume). A non-positive maxBytes means unlimited.
+// PendingSlices 返回链中最多 maxBytes 的未读字节，以独立切片形式返回
+// （每个非空块一个切片），受 maxBytes 上限限制。返回的切片是缓冲区块
+// 的别名，仅在下一次变更（Append/Alloc/Consume）之前有效。
+// 非正数 maxBytes 表示无限制
 func (b *OutboundBuffer) PendingSlices(maxBytes int) [][]byte {
 	if b.total == 0 {
 		return nil
@@ -135,7 +130,7 @@ func (b *OutboundBuffer) PendingSlices(maxBytes int) [][]byte {
 	return out
 }
 
-// Reset drops all pending bytes and returns blocks to the pool.
+// Reset 丢弃所有待处理字节并将块归还池中
 func (b *OutboundBuffer) Reset() {
 	for i := range b.blocks {
 		b.pool.Put(b.blocks[i])
@@ -145,10 +140,9 @@ func (b *OutboundBuffer) Reset() {
 	b.total = 0
 }
 
-// Writer is a direct-write handle that allocates space in the buffer so callers
-// can encode into it without a temporary []byte. Alloc returns a slice into the
-// current block (growing the chain when needed); Flush reports how many bytes
-// were appended since the Writer was created.
+// Writer 是一个直接写入句柄，在缓冲区中分配空间，使调用方可以直接编码写入
+// 而无需临时 []byte。Alloc 返回指向当前块的切片（必要时扩展链）；
+// Flush 报告自 Writer 创建以来追加的字节数
 type Writer struct {
 	out  *OutboundBuffer
 	mark int
@@ -158,9 +152,8 @@ func (b *OutboundBuffer) Writer() Writer {
 	return Writer{out: b, mark: b.total}
 }
 
-// Alloc returns a writable slice of length n that aliases the buffer. n must be
-// <= the pool block size for the in-place fast path; larger allocations fall
-// back to a standalone buffer (not pooled).
+// Alloc 返回长度为 n 的可写切片，该切片是缓冲区的别名。n 必须 <= 池块大小
+// 才能走原地快速路径；更大的分配会回退到独立缓冲区（不池化）
 func (w Writer) Alloc(n int) []byte {
 	if n <= 0 {
 		return nil
@@ -179,7 +172,7 @@ func (w Writer) Alloc(n int) []byte {
 	return (*last)[old : old+n]
 }
 
-// Flush reports the number of bytes appended since this Writer was created.
+// Flush 报告自本 Writer 创建以来追加的字节数
 func (w Writer) Flush() int {
 	return w.out.total - w.mark
 }

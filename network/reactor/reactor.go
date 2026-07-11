@@ -49,9 +49,8 @@ type Reactor struct {
 	waitErr      error
 	fatalErr     error
 
-	// connCount is the live count of accepted connections, used for
-	// MaxConnections admission. Incremented by the counting handler on OnOpen
-	// and decremented on OnClose.
+	// connCount 是已接受连接的活动计数，用于 MaxConnections 准入控制
+	// 由 countingHandler 在 OnOpen 时递增，OnClose 时递减
 	connCount atomic.Int64
 
 	listenGateForTest <-chan struct{}
@@ -60,9 +59,8 @@ type Reactor struct {
 	acceptorForTest   func(int, acceptor.OnAccept, option.ListenerOption, acceptor.OnFatal) *acceptor.Acceptor
 }
 
-// countingHandler wraps the user handler to maintain the reactor's live
-// connection counter for MaxConnections admission. All methods forward to the
-// underlying handler; only OnOpen/OnClose adjust the counter.
+// countingHandler 包装用户 handler，为 MaxConnections 准入控制维护 reactor 的活动连接计数器
+// 所有方法转发给底层 handler，仅 OnOpen/OnClose 调整计数器
 type countingHandler struct {
 	inner handler.Handler
 	count *atomic.Int64
@@ -153,8 +151,7 @@ func (r *Reactor) Listen() (net.Addr, error) {
 		return nil, fmt.Errorf("%w: reactor shut down during Listen", neterr.ErrClosed)
 	}
 	r.ln, r.group, r.acc = ln, group, acc
-	// Wrap the user handler so the reactor can enforce MaxConnections admission
-	// via a live connection counter.
+	// 包装用户 handler，使 reactor 可以通过活动连接计数器实施 MaxConnections 准入控制
 	r.handler = &countingHandler{inner: r.handler, count: &r.connCount}
 	r.mu.Unlock()
 
@@ -241,15 +238,14 @@ func (r *Reactor) Shutdown() error {
 	return nil
 }
 
-// GracefulShutdown stops accepting new connections, then initiates shutdown.
-// Existing connections drain their pending writes during the loops' cleanup
-// before their fds are released, so queued data is not silently dropped. It is
-// idempotent and non-blocking; call Wait to block for completion.
+// GracefulShutdown 停止接受新连接，然后启动关闭流程
+// 现有连接在 fd 释放前会在 loop 清理过程中排空待发送数据，因此排队的消息不会被静默丢弃
+// 它是幂等的且非阻塞的，调用 Wait 可阻塞等待完成
 func (r *Reactor) GracefulShutdown() error {
 	r.mu.Lock()
 	ln, acc := r.ln, r.acc
 	r.mu.Unlock()
-	// Stop accepting first so no new connections arrive during drain.
+	// 先停止接受连接，以便在排空期间不会有新连接到达
 	if acc != nil {
 		acc.Stop()
 		acc.Wait()
@@ -306,15 +302,13 @@ func (r *Reactor) onAccept(fd int) error {
 	runtimeHard := r.opt.Backpressure.RuntimeHardLimit
 	r.mu.Unlock()
 
-	// MaxConnections admission: a non-zero limit caps the live connection count.
-	// The check is a snapshot; concurrent accepts may briefly exceed it, which is
-	// acceptable for a soft admission cap.
+	// MaxConnections 准入控制：非零限制值会约束活动连接数
+	// 此检查是快照式的，并发 accept 可能短暂超限，这对于软准入上限是可以接受的
 	if maxConn > 0 && r.connCount.Load() >= int64(maxConn) {
 		_ = unix.Close(fd)
 		return neterr.ErrClosed
 	}
-	// Runtime-level backpressure: if aggregate pending bytes across all loops
-	// exceed the runtime hard limit, reject new connections until load drains.
+	// Runtime 级别的背压：如果所有 loop 的待处理字节总数超过 runtime 硬限制，则拒绝新连接直到负载降低
 	if runtimeHard > 0 && group != nil && group.TotalPending() > int64(runtimeHard) {
 		_ = unix.Close(fd)
 		return neterr.ErrClosed
@@ -350,14 +344,12 @@ func (r *Reactor) ConnectionCounts() []int {
 	return group.ConnectionCounts()
 }
 
-// Dial initiates a non-blocking outbound connection to the given address and
-// delivers the established connection (or an error) to onConnect. It selects a
-// loop via load-aware Pick, creates a nonblocking socket via the connector, and
-// either registers an immediate connect (loopback) or arms connect-completion
-// interest with a timeout. The first version does not retry failed dials.
+// Dial 向给定地址发起非阻塞出站连接，并将已建立的连接（或错误）传递给 onConnect
+// 它通过负载感知的 Pick 选择 loop，通过 connector 创建非阻塞 socket
+// 然后要么注册即时连接（loopback），要么设置连接完成事件及超时
+// 当前版本不会重试失败的拨号
 //
-// onConnect is invoked from the owning EventLoop goroutine; it receives a nil
-// connection and non-nil error on failure (including timeout or refusal).
+// onConnect 在所属的 EventLoop goroutine 中调用，失败时（包括超时或拒绝）会收到 nil 连接和非 nil 错误
 func (r *Reactor) Dial(network, address string, h handler.Handler, timeout time.Duration, onConnect func(handler.Connection, error)) error {
 	r.mu.Lock()
 	if r.state != reactorListening {
@@ -373,7 +365,7 @@ func (r *Reactor) Dial(network, address string, h handler.Handler, timeout time.
 	}
 	res, err := connector.CreateAndConnect(network, address)
 	if err != nil {
-		// connector.CreateAndConnect already closed the fd on error.
+		// connector.CreateAndConnect 在出错时已关闭 fd
 		go onConnect(nil, err)
 		return nil
 	}
@@ -385,8 +377,7 @@ func (r *Reactor) Dial(network, address string, h handler.Handler, timeout time.
 			timeoutTicks = 1
 		}
 	}
-	// Compose the reactor's counting wrapper (for admission accounting) with
-	// the dial caller's handler (for packet dispatch).
+	// 将 reactor 的计数包装器（用于准入计账）与拨号调用者的 handler（用于消息分发）组合
 	wrapped := &compositeHandler{outer: handlerToUse, inner: h}
 	deliver := func(c handler.Connection, err error) { onConnect(c, err) }
 	switch res.Outcome {
@@ -401,13 +392,11 @@ func (r *Reactor) Dial(network, address string, h handler.Handler, timeout time.
 	}
 }
 
-// compositeHandler routes lifecycle events through the reactor's counting
-// wrapper (outer) while dispatching packet/error events to the dial-specific
-// handler (inner). This keeps MaxConnections accounting accurate for dialed
-// connections.
+// compositeHandler 将生命周期事件路由经过 reactor 的计数包装器（outer），同时将消息/错误事件分发给拨号专用的 handler（inner）
+// 这样可以为拨号连接保持 MaxConnections 计数的准确性
 type compositeHandler struct {
-	outer handler.Handler // counting wrapper
-	inner handler.Handler // dial caller's handler
+	outer handler.Handler // 计数包装器
+	inner handler.Handler // 拨号调用者的 handler
 }
 
 func (c *compositeHandler) OnOpen(conn handler.Connection)                       { c.outer.OnOpen(conn) }
@@ -415,8 +404,8 @@ func (c *compositeHandler) OnPacket(conn handler.Connection, p packet.PacketView
 func (c *compositeHandler) OnClose(conn handler.Connection, err error)           { c.outer.OnClose(conn, err) }
 func (c *compositeHandler) OnError(conn handler.Connection, err error) { c.inner.OnError(conn, err) }
 
-// boundAddr returns the bound listening address, or nil before Listen
-// completes. It is a test-only seam (unexported).
+// boundAddr 返回绑定的监听地址，Listen 完成前返回 nil
+// 仅为测试用的接缝（未导出）
 func (r *Reactor) boundAddr() net.Addr {
 	r.mu.Lock()
 	defer r.mu.Unlock()

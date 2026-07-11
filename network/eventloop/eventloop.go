@@ -57,9 +57,8 @@ type EventLoop struct {
 	handlers      map[int]handler.Handler
 	fds     map[int]*fdGuard
 	readBuf       []byte
-	// load is the sum of pending bytes across this loop's connections,
-	// maintained atomically as connections enqueue/drain writes. It feeds the
-	// load-aware EventLoopGroup.Pick.
+	// load 是此 loop 所有连接的待发送字节总和，在连接入队/排空写入时
+	// 原子更新。它为负载感知的 EventLoopGroup.Pick 提供数据
 	load   atomic.Int64
 	onFatal       func(error)
 	waitPoller    func(*poller.Poller, int, int) ([]poller.Event, error)
@@ -107,8 +106,8 @@ func (l *EventLoop) Submit(fn func()) error {
 	return nil
 }
 
-// SubmitCmd pushes a pooled Runnable command. The command must return itself to
-// its pool in Run(). It is the closure-free counterpart to Submit.
+// SubmitCmd 推送一个池化的 Runnable 命令。该命令必须在 Run() 中将自身归还
+// 给其池。它是 Submit 的无闭包对应版本
 func (l *EventLoop) SubmitCmd(r Runnable) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -122,7 +121,7 @@ func (l *EventLoop) SubmitCmd(r Runnable) error {
 	return nil
 }
 
-// start initializes the poller before publishing the loop as running.
+// start 在将 loop 发布为运行中之前初始化 poller
 func (l *EventLoop) start() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -151,7 +150,7 @@ func (l *EventLoop) Run() (err error) {
 		defer runtime.UnlockOSThread()
 	}
 	defer func() {
-		// Publish the exit barrier before fatal reporting or resource cleanup.
+		// 在 fatal 上报或资源清理之前发布退出屏障
 		l.mu.Lock()
 		l.exiting.Store(true)
 		l.stopRequested.Store(true)
@@ -286,8 +285,8 @@ func (r *registration) cancel() bool {
 	return true
 }
 
-// RegisterAccepted synchronously transfers fd ownership to this loop. On any
-// error it closes fd, so callers must not close it after invoking this method.
+// RegisterAccepted 同步地将 fd 所有权转移给此 loop。任何错误都会关闭 fd，
+// 因此调用方在调用此方法后不得再关闭它
 func (l *EventLoop) RegisterAccepted(fd int, h handler.Handler) error {
 	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
@@ -313,8 +312,8 @@ func (l *EventLoop) RegisterAccepted(fd int, h handler.Handler) error {
 		if r.cancel() {
 			return neterr.ErrClosed
 		}
-		// Once running, the loop permanently owns the descriptor. A panic may
-		// prevent a result, but the caller must never close loop-owned state.
+		// 一旦开始运行，loop 永久拥有该描述符。panic 可能会阻止返回结果，
+		// 但调用方绝不能关闭 loop 拥有的状态
 		select {
 		case err := <-r.result:
 			return err
@@ -370,9 +369,9 @@ func (l *EventLoop) registerEstablished(handle *fdGuard, role connection.Role, h
 	return nil
 }
 
-// lookupLocal resolves a connection by identity, validating that generation
-// still matches the live owner. It is safe only when called from this loop's
-// own goroutine (i.e. from within a task submitted via Submit).
+// lookupLocal 通过身份标识解析连接，验证 generation 仍然匹配活跃的 owner。
+// 仅在从此 loop 自己的 goroutine 调用时（即从通过 Submit 提交的任务中
+// 调用）才是安全的
 func (l *EventLoop) lookupLocal(id connection.ID, generation connection.Generation) *conn.Conn {
 	owner, ok := l.conns[id]
 	if !ok || owner.Generation() != generation {
@@ -429,9 +428,8 @@ func (l *EventLoop) handleConnIO(ev poller.Event, owner *conn.Conn) {
 	}
 }
 
-// connectContext tracks a non-blocking connect in progress. It is installed as
-// the poller Attachment UserData while a connect is pending so handleIO can
-// distinguish connect completion from normal connection I/O.
+// connectContext 跟踪正在进行中的非阻塞连接。在连接挂起期间，它作为 poller
+// Attachment 的 UserData 安装，以便 handleIO 能区分连接完成和正常连接 I/O
 type connectContext struct {
 	fd       int
 	handle   *fdGuard
@@ -441,11 +439,10 @@ type connectContext struct {
 	settled  bool
 }
 
-// RegisterConnecting registers fd for connect-completion notification. It is
-// synchronous: it returns nil once the connect interest is armed, or an error
-// if the loop is closing. The actual connect result is delivered asynchronously
-// via onResult(handle, nil) on success or onResult(nil, err) on failure/timeout.
-// timeoutTicks is in TimingWheel ticks (0 means a single tick).
+// RegisterConnecting 为连接完成通知注册 fd。它是同步的：一旦连接兴趣
+// 被设置即返回 nil，如果 loop 正在关闭则返回错误。实际的连接结果通过
+// onResult(handle, nil)（成功）或 onResult(nil, err)（失败/超时）
+// 异步传递。timeoutTicks 以 TimingWheel tick 为单位（0 表示单个 tick）
 func (l *EventLoop) RegisterConnecting(fd int, h handler.Handler, timeoutTicks uint64, onResult func(handler.Connection, error)) error {
 	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
@@ -509,10 +506,10 @@ func (l *EventLoop) registerConnecting(handle *fdGuard, h handler.Handler, timeo
 	return nil
 }
 
-// RegisterDialed registers an immediately-connected fd (e.g. loopback connect
-// that returned 0) as an established connection in the RoleDialed role, then
-// delivers its facade via onResult. It is synchronous: it returns nil once the
-// connection is registered (and onResult has been invoked on the owning loop).
+// RegisterDialed 将一个立即可用的 fd（例如返回 0 的 loopback connect）
+// 注册为 RoleDialed 角色的已建立连接，然后通过 onResult 传递其外观。
+// 它是同步的：一旦连接注册完成（且 onResult 已在所属 loop 上被调用）
+// 即返回 nil
 func (l *EventLoop) RegisterDialed(fd int, h handler.Handler, onResult func(handler.Connection, error)) error {
 	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
@@ -562,7 +559,7 @@ func (l *EventLoop) RegisterDialed(fd int, h handler.Handler, onResult func(hand
 	}
 }
 
-// handleConnectComplete runs when EPOLLOUT/EPOLLERR fires on a connecting fd.
+// handleConnectComplete 在连接 fd 上触发 EPOLLOUT/EPOLLERR 时运行
 func (l *EventLoop) handleConnectComplete(ctx *connectContext) {
 	if ctx.settled {
 		return
@@ -577,8 +574,7 @@ func (l *EventLoop) handleConnectComplete(ctx *connectContext) {
 		l.failConnect(ctx, fmt.Errorf("connect: %w", unix.Errno(soe)))
 		return
 	}
-	// Connect succeeded: tear down connect interest and re-register as an
-	// established dialed connection.
+	// 连接成功：拆除连接兴趣并重新注册为已建立的 dialed 连接
 	ctx.settled = true
 	if ctx.timer != nil {
 		l.wheel.Cancel(ctx.timer)
@@ -587,7 +583,7 @@ func (l *EventLoop) handleConnectComplete(ctx *connectContext) {
 	delete(l.attachments, fd)
 	_ = l.poller.Delete(fd)
 	if err := l.registerEstablished(ctx.handle, connection.RoleDialed, ctx.h); err != nil {
-		// registerEstablished closed the fd on failure.
+		// registerEstablished 在失败时会关闭 fd
 		ctx.onResult(nil, err)
 		return
 	}
@@ -599,7 +595,7 @@ func (l *EventLoop) handleConnectComplete(ctx *connectContext) {
 	ctx.onResult(owner.Handle(), nil)
 }
 
-// handleConnectTimeout runs when the connect deadline fires before completion.
+// handleConnectTimeout 在连接超时截止时间触发但连接未完成时运行
 func (l *EventLoop) handleConnectTimeout(ctx *connectContext) {
 	if ctx.settled {
 		return
@@ -607,7 +603,7 @@ func (l *EventLoop) handleConnectTimeout(ctx *connectContext) {
 	l.failConnect(ctx, fmt.Errorf("connect: %w", unix.ETIMEDOUT))
 }
 
-// failConnect settles a connect context as failed and releases its resources.
+// failConnect 将连接上下文标记为失败并释放其资源
 func (l *EventLoop) failConnect(ctx *connectContext, cause error) {
 	if ctx.settled {
 		return
@@ -642,17 +638,15 @@ func (l *EventLoop) disableWrite(owner *conn.Conn) error {
 	if att == nil || l.owners[fd] != owner {
 		return neterr.ErrClosed
 	}
-	// When disabling write after a flush, restore read-pause state: if the
-	// connection is under read backpressure keep EPOLLIN off (ModWrite), else
-	// drop back to read-only (ModRead).
+	// 在 flush 后禁用写入时，恢复读取暂停状态：如果连接处于读反压状态，
+	// 保持 EPOLLIN 关闭（ModWrite），否则回退到只读（ModRead）
 	if owner.ReadPaused() {
 		return l.poller.ModWrite(att, l.opt.Poller.EdgeTriggered)
 	}
 	return l.poller.ModRead(att, l.opt.Poller.EdgeTriggered)
 }
 
-// enableRead resumes EPOLLIN after outbound backpressure drained below the low
-// watermark. It is invoked only on the owning loop.
+// enableRead 在发送反压降至低水位以下后恢复 EPOLLIN。仅在所属 loop 上调用
 func (l *EventLoop) enableRead(owner *conn.Conn) error {
 	if owner == nil {
 		return neterr.ErrClosed
@@ -662,15 +656,15 @@ func (l *EventLoop) enableRead(owner *conn.Conn) error {
 	if att == nil || l.owners[fd] != owner {
 		return neterr.ErrClosed
 	}
-	// Pick the combined mode that reflects current write interest.
+	// 选择反映当前写入兴趣的组合模式
 	if owner.WriteArmed() {
 		return l.poller.ModReadWrite(att, l.opt.Poller.EdgeTriggered)
 	}
 	return l.poller.ModRead(att, l.opt.Poller.EdgeTriggered)
 }
 
-// disableRead pauses EPOLLIN under outbound backpressure, keeping EPOLLOUT if
-// writes are pending so drains continue.
+// disableRead 在发送反压下暂停 EPOLLIN，如果有待发送数据则保持 EPOLLOUT，
+// 以继续排空
 func (l *EventLoop) disableRead(owner *conn.Conn) error {
 	if owner == nil {
 		return neterr.ErrClosed
@@ -681,28 +675,27 @@ func (l *EventLoop) disableRead(owner *conn.Conn) error {
 		return neterr.ErrClosed
 	}
 	if owner.WriteArmed() {
-		// Keep EPOLLOUT; read stays armed via ModReadWrite would also keep
-		// EPOLLIN, so we must use ModWrite to drop EPOLLIN while keeping write.
+		// 保持 EPOLLOUT；通过 ModReadWrite 保持读取会同时保持 EPOLLIN，
+		// 因此必须使用 ModWrite 来舍弃 EPOLLIN 同时保持写入
 		return l.poller.ModWrite(att, l.opt.Poller.EdgeTriggered)
 	}
-	// No pending write: fully remove interest by re-registering write-only so
-	// EPOLLOUT edge events still fire when buffer frees (rare under no load).
+	// 无待发送数据：通过重新注册为只写来完全移除兴趣，
+	// 这样当缓冲区释放时 EPOLLOUT 边沿事件仍能触发（无负载情况下少见）
 	return l.poller.ModWrite(att, l.opt.Poller.EdgeTriggered)
 }
 
-// onPendingDelta maintains the loop's aggregate pending-byte counter for
-// load-aware scheduling.
+// onPendingDelta 维护 loop 的聚合待发送字节计数器，用于负载感知调度
 func (l *EventLoop) onPendingDelta(delta int64) {
 	l.load.Add(delta)
 }
 
-// scheduleTimer arms a one-shot timer on this loop's TimingWheel.
+// scheduleTimer 在此 loop 的 TimingWheel 上设置一次性定时器
 func (l *EventLoop) scheduleTimer(_ *conn.Conn, ticks uint64, cb timer.Callback) *timer.Entry {
 	return l.wheel.After(ticks, cb)
 }
 
-// PendingBytes returns the aggregate pending write bytes across this loop's
-// connections. Safe to call from any goroutine.
+// PendingBytes 返回此 loop 所有连接的聚合待发送写入字节数。可从任意
+// goroutine 安全调用
 func (l *EventLoop) PendingBytes() int64 {
 	return l.load.Load()
 }
@@ -750,9 +743,8 @@ func (l *EventLoop) closeConnection(owner *conn.Conn, cause error) error {
 	if l.owners[fd] != owner {
 		return nil
 	}
-	// Graceful drain: if the caller requested DrainClose, attempt a final flush
-	// of pending writes before releasing the fd. CloseDirect must not have run
-	// yet (it resets the outbound buffer).
+	// 优雅排空：如果调用方请求了 DrainClose，在释放 fd 之前尝试最后一次
+	// 刷新待发送数据。CloseDirect 此时不能已经运行（它会重置发送缓冲区）
 	if owner.DrainRequested() {
 		_, _ = owner.Flush(l.opt.Connection.WriteBudget)
 	}
@@ -787,8 +779,8 @@ func (l *EventLoop) closeConnection(owner *conn.Conn, cause error) error {
 
 func (l *EventLoop) cleanup() {
 	for fd, owner := range l.owners {
-		// Drain-on-shutdown: best-effort flush pending writes before releasing
-		// the fd so a graceful shutdown does not drop queued data.
+		// 关闭时排空：在释放 fd 之前尽力刷新待发送数据，使优雅关闭
+		// 不会丢弃已排队数据
 		_, _ = owner.Flush(l.opt.Connection.WriteBudget)
 		_ = l.closeConnection(owner, neterr.ErrClosed)
 		// Defensive removal guarantees progress if any owner state is inconsistent.

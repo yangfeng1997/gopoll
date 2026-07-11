@@ -10,14 +10,13 @@ import (
 	neterr "gopoll/network/internal/errors"
 )
 
-// ConnRouter submits a connection command to its owning EventLoop. The loop
-// validates id and generation before invoking task.
+// ConnRouter 将连接命令提交到其所属的 EventLoop。loop 在调用 task 之前
+// 验证 id 和 generation
 type ConnRouter func(loopID uint64, id connection.ID, generation connection.Generation, task func(*Conn)) error
 
 var globalRouter atomic.Pointer[ConnRouter]
 
-// SetRouter installs the process-wide connection command router. Passing nil
-// clears the router.
+// SetRouter 安装进程范围的连接命令路由器。传入 nil 会清除路由器
 func SetRouter(router ConnRouter) {
 	if router == nil {
 		globalRouter.Store(nil)
@@ -35,17 +34,16 @@ func submitConn(loopID uint64, id connection.ID, generation connection.Generatio
 	return (*router)(loopID, id, generation, task)
 }
 
-// activeConn holds the Conn of the connection currently being dispatched
-// by the owning loop's OnPacket handler. It is set by the EventLoop before
-// calling OnPacket and cleared afterward, providing a stack-like guard that
-// Handle.WriteDirect uses to perform inline writes without an async submit.
+// activeConn 持有当前正在由所属 loop 的 OnPacket handler 分派的连接的 Conn。
+// 它由 EventLoop 在调用 OnPacket 前设置，调用后清除，提供类似栈的保护，
+// Handle.WriteDirect 利用它执行内联写入而无需异步提交
 var activeConn atomic.Pointer[Conn]
 
-// SetActiveConn marks owner as being in-flight during an OnPacket dispatch.
-// Call ClearActiveConn when the handler returns.
+// SetActiveConn 将 owner 标记为在 OnPacket 分派期间处于执行中状态。
+// handler 返回后调用 ClearActiveConn
 func SetActiveConn(owner *Conn) { activeConn.Store(owner) }
 
-// ClearActiveConn clears the in-flight dispatch marker.
+// ClearActiveConn 清除执行中分派标记
 func ClearActiveConn() { activeConn.Store(nil) }
 
 type connKey struct {

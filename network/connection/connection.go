@@ -1,10 +1,10 @@
 //go:build linux && amd64
 
-// Package connection defines the public identity metadata of a network
-// connection. Runtime socket state is deliberately kept in network/internal.
+// Package connection 定义了网络连接的公共身份元数据。运行时 socket 状态有意放在
+// network/internal 中
 package connection
 
-// Role describes whether a connection was accepted or actively dialed.
+// Role 描述连接是被接受的还是主动拨出的
 type Role uint8
 
 const (

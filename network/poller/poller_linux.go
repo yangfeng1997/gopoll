@@ -10,11 +10,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Poller is a Linux epoll abstraction that manages an epoll fd, an eventfd
-// (for cross-goroutine wakeup), and optionally a timerfd (for periodic tick
-// wakeup). It is not safe for concurrent use; the owning EventLoop goroutine
-// is the only caller of Wait, AddRead, ModReadWrite, ModRead, and Delete.
-// Wakeup is safe to call from any goroutine.
+// Poller 是 Linux epoll 的抽象，管理一个 epoll fd、一个 eventfd（用于跨 goroutine
+// 唤醒）以及可选的 timerfd（用于周期性 tick 唤醒）。它不支持并发使用；拥有该 Poller
+// 的 EventLoop goroutine 是 Wait、AddRead、ModReadWrite、ModRead 和 Delete 的唯一
+// 调用者。Wakeup 可以从任意 goroutine 安全调用
 type Poller struct {
 	epfd        int
 	eventfd     int
@@ -24,8 +23,8 @@ type Poller struct {
 	attachments map[int]*Attachment
 }
 
-// Open creates a new Poller. If maxEvents <= 0, it defaults to 1024.
-// If tick > 0, a timerfd is armed to fire every tick duration.
+// Open 创建一个新的 Poller。如果 maxEvents <= 0，默认值为 1024。
+// 如果 tick > 0，会设置 timerfd 每隔 tick 时长触发一次
 func Open(maxEvents int, tick time.Duration) (*Poller, error) {
 	if maxEvents <= 0 {
 		maxEvents = 1024
@@ -58,13 +57,13 @@ func Open(maxEvents int, tick time.Duration) (*Poller, error) {
 		attachments: make(map[int]*Attachment),
 	}
 
-	// Add eventfd to epoll set for wakeup notifications.
+	// 将 eventfd 加入 epoll 集合以接收唤醒通知
 	if err := p.addSpecial(efd); err != nil {
 		p.Close()
 		return nil, err
 	}
 
-	// Add timerfd to epoll set for tick notifications.
+	// 将 timerfd 加入 epoll 集合以接收 tick 通知
 	if err := p.addSpecial(tfd); err != nil {
 		p.Close()
 		return nil, err
@@ -84,8 +83,7 @@ func Open(maxEvents int, tick time.Duration) (*Poller, error) {
 	return p, nil
 }
 
-// addSpecial registers an internal fd (eventfd or timerfd) into the epoll set
-// with EPOLLIN interest.
+// addSpecial 将内部 fd（eventfd 或 timerfd）以 EPOLLIN 兴趣注册到 epoll 集合中
 func (p *Poller) addSpecial(fd int) error {
 	ev := &unix.EpollEvent{
 		Events: unix.EPOLLIN,
@@ -94,8 +92,8 @@ func (p *Poller) addSpecial(fd int) error {
 	return unix.EpollCtl(p.epfd, unix.EPOLL_CTL_ADD, fd, ev)
 }
 
-// AddRead registers fd for readability. The Attachment is stored and returned
-// in subsequent Event structs. If edge is true, EPOLLET is used.
+// AddRead 将 fd 注册为可读监听。Attachment 会被存储并在后续 Event 中返回。如果
+// edge 为 true，则使用 EPOLLET
 func (p *Poller) AddRead(a *Attachment, edge bool) error {
 	events := uint32(unix.EPOLLIN | unix.EPOLLRDHUP)
 	if edge {
@@ -109,10 +107,9 @@ func (p *Poller) AddRead(a *Attachment, edge bool) error {
 	return nil
 }
 
-// AddConnect registers fd for writability to detect non-blocking connect(2)
-// completion. EPOLLERR and EPOLLHUP are always reported by the kernel for
-// connected sockets, so a connect failure surfaces as an EPOLLHUP/EPOLLERR
-// event alongside (or instead of) EPOLLOUT.
+// AddConnect 将 fd 注册为可写监听，用于检测非阻塞 connect(2) 的完成状态。
+// EPOLLERR 和 EPOLLHUP 对于已连接的 socket 总是由内核上报，因此连接失败会表现为
+// EPOLLHUP/EPOLLERR 事件伴随（或替代）EPOLLOUT
 func (p *Poller) AddConnect(a *Attachment, edge bool) error {
 	events := uint32(unix.EPOLLOUT)
 	if edge {
@@ -126,8 +123,7 @@ func (p *Poller) AddConnect(a *Attachment, edge bool) error {
 	return nil
 }
 
-// ModReadWrite changes an already-registered fd to watch both readability
-// and writability.
+// ModReadWrite 将已注册的 fd 修改为同时监听可读和可写
 func (p *Poller) ModReadWrite(a *Attachment, edge bool) error {
 	events := uint32(unix.EPOLLIN | unix.EPOLLOUT | unix.EPOLLRDHUP)
 	if edge {
@@ -137,7 +133,7 @@ func (p *Poller) ModReadWrite(a *Attachment, edge bool) error {
 	return unix.EpollCtl(p.epfd, unix.EPOLL_CTL_MOD, a.FD, ev)
 }
 
-// ModRead changes an already-registered fd to watch only readability.
+// ModRead 将已注册的 fd 修改为仅监听可读
 func (p *Poller) ModRead(a *Attachment, edge bool) error {
 	events := uint32(unix.EPOLLIN | unix.EPOLLRDHUP)
 	if edge {
@@ -147,10 +143,9 @@ func (p *Poller) ModRead(a *Attachment, edge bool) error {
 	return unix.EpollCtl(p.epfd, unix.EPOLL_CTL_MOD, a.FD, ev)
 }
 
-// ModWrite changes an already-registered fd to watch only writability. This is
-// used to pause reads under outbound backpressure: the fd stays registered for
-// EPOLLOUT (so pending writes still flush) while EPOLLIN is removed so a fast
-// producer cannot pile more data onto a slow consumer.
+// ModWrite 将已注册的 fd 修改为仅监听可写。用于在出站背压下暂停读取：fd 保持
+// EPOLLOUT 注册（以便待发送数据仍能刷新），同时移除 EPOLLIN，这样快速生产者不会向
+// 慢速消费者继续堆积数据
 func (p *Poller) ModWrite(a *Attachment, edge bool) error {
 	events := uint32(unix.EPOLLOUT | unix.EPOLLRDHUP)
 	if edge {
@@ -160,7 +155,7 @@ func (p *Poller) ModWrite(a *Attachment, edge bool) error {
 	return unix.EpollCtl(p.epfd, unix.EPOLL_CTL_MOD, a.FD, ev)
 }
 
-// Delete removes fd from the epoll set and drops its attachment.
+// Delete 从 epoll 集合中移除 fd 并丢弃其 attachment
 func (p *Poller) Delete(fd int) error {
 	defer delete(p.attachments, fd)
 	err := unix.EpollCtl(p.epfd, unix.EPOLL_CTL_DEL, fd, nil)
@@ -170,8 +165,8 @@ func (p *Poller) Delete(fd int) error {
 	return err
 }
 
-// Wakeup writes 1 to the eventfd to wake a blocked Wait call. Safe to call
-// from any goroutine. Returns nil on EAGAIN (eventfd counter saturated).
+// Wakeup 向 eventfd 写入 1 以唤醒阻塞的 Wait 调用。可从任意 goroutine 安全调用。
+// 在 EAGAIN（eventfd 计数器饱和）时返回 nil
 func (p *Poller) Wakeup() error {
 	var buf [8]byte
 	binary.LittleEndian.PutUint64(buf[:], 1)
@@ -187,15 +182,14 @@ func (p *Poller) Wakeup() error {
 	}
 }
 
-// Wait blocks until at least one event is ready, then returns up to max
-// events. The returned slice is valid only until the next Wait call.
+// Wait 阻塞直到至少有一个事件就绪，然后返回最多 max 个事件。返回的切片仅在
+// 下一次 Wait 调用之前有效
 func (p *Poller) Wait(max int) ([]Event, error) {
 	return p.WaitTimeout(max, -1)
 }
 
-// WaitTimeout waits with an epoll timeout in milliseconds. Zero is a
-// non-blocking poll and a negative timeout blocks. The returned slice aliases
-// Poller-owned storage and is valid only until the next wait.
+// WaitTimeout 以毫秒为单位的 epoll 超时等待。零表示非阻塞轮询，负数表示阻塞。
+// 返回的切片引用 Poller 自身存储，仅在下一次等待之前有效
 func (p *Poller) WaitTimeout(max int, timeoutMS int) ([]Event, error) {
 	if max <= 0 || max > len(p.events) {
 		max = len(p.events)
@@ -239,8 +233,7 @@ func (p *Poller) WaitTimeout(max int, timeoutMS int) ([]Event, error) {
 	return out, nil
 }
 
-// drainCounter reads from an eventfd or timerfd until EAGAIN to reset the
-// ready counter.
+// drainCounter 从 eventfd 或 timerfd 读取直到 EAGAIN，以重置就绪计数器
 func (p *Poller) drainCounter(fd int) uint64 {
 	var buf [8]byte
 	var total uint64
@@ -263,19 +256,19 @@ func (p *Poller) drainCounter(fd int) uint64 {
 	}
 }
 
-// Close releases all kernel resources. It is safe to call multiple times.
+// Close 释放所有内核资源。可多次安全调用
 func (p *Poller) Close() error {
-	// Close timerfd if it was created.
+	// 如果已创建，关闭 timerfd
 	if p.timerfd >= 0 {
 		unix.Close(p.timerfd)
 		p.timerfd = -1
 	}
-	// Close eventfd if it was created.
+	// 如果已创建，关闭 eventfd
 	if p.eventfd >= 0 {
 		unix.Close(p.eventfd)
 		p.eventfd = -1
 	}
-	// Close epoll fd. This is the primary resource.
+	// 关闭 epoll fd。这是主要资源
 	if p.epfd >= 0 {
 		err := unix.Close(p.epfd)
 		p.epfd = -1

@@ -32,8 +32,8 @@ const (
 
 const DefaultTimingWheelTick = 100 * time.Millisecond
 
-// DefaultCodecFactory produces a length-field codec that uses the configured
-// MaxFrameSize as the frame-size limit and MaxPacketSize as the envelope limit.
+// DefaultCodecFactory 生成一个长度字段编解码器，使用配置的 MaxFrameSize
+// 作为帧大小限制，MaxPacketSize 作为信封限制
 var DefaultCodecFactory CodecFactory = func(b BufferOption) codec.Codec {
 	return codec.NewLengthFieldCodec(b.MaxPacketSize, b.MaxFrameSize)
 }

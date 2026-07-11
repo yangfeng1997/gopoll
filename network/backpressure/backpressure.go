@@ -2,33 +2,30 @@
 
 package backpressure
 
-// Conn describes the backpressure state of a connection's outbound queue.
+// Conn 描述连接的出站队列背压状态
 type Conn uint8
 
 const (
-	// Writable means pending bytes are below the high watermark.
+	// Writable 表示待发送字节低于高水位线
 	Writable Conn = iota
-	// NonWritable means pending bytes exceed the high watermark but not the hard limit.
+	// NonWritable 表示待发送字节超过高水位线但未超过硬限制
 	NonWritable
-	// HardLimitExceeded means pending bytes exceed the hard limit; the connection
-	// should be closed and new enqueues must be rejected.
+	// HardLimitExceeded 表示待发送字节超过硬限制；应关闭连接且拒绝新的入队操作
 	HardLimitExceeded
 )
 
-// Watermark holds the high and hard thresholds for outbound backpressure.
+// Watermark 保存出站背压的高水位线和硬限制阈值
 type Watermark struct {
 	High int
 	Hard int
 }
 
-// NewWatermark constructs a Watermark with the given high and hard limits.
-// A zero value for either limit disables that threshold.
+// NewWatermark 使用给定的高水位线和硬限制构造 Watermark。任一限制的零值表示禁用
+// 该阈值。
 //
-// To keep the constructor panic-free and return no error, an inverted
-// configuration (high>0, hard>0 and hard<high) is normalized by swapping the
-// two values, so that High<=Hard always holds. A well-formed caller is
-// unaffected; a misconfigured caller gets the less dangerous of the two
-// orderings rather than a panic.
+// 为确保构造函数不 panic 且不返回错误，颠倒的配置（high>0、hard>0 且 hard<high）
+// 会通过交换两个值来规范化，使得 High<=Hard 始终成立。正确配置的调用者不受影响；
+// 配置错误的调用者得到两种顺序中危害较小的那个，而不是 panic
 func NewWatermark(high, hard int) Watermark {
 	if high > 0 && hard > 0 && hard < high {
 		high, hard = hard, high
@@ -36,7 +33,7 @@ func NewWatermark(high, hard int) Watermark {
 	return Watermark{High: high, Hard: hard}
 }
 
-// Check returns the backpressure Conn for the given pending byte count.
+// Check 根据给定的待发送字节数返回对应的背压 Conn 状态
 func (w Watermark) Check(pending int) Conn {
 	if w.Hard > 0 && pending > w.Hard {
 		return HardLimitExceeded

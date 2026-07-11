@@ -28,20 +28,19 @@ type NullLogger struct{}
 
 func (NullLogger) Printf(string, ...any) {}
 
-// Metrics is the observability hook for low-overhead runtime counters. Hook
-// methods are invoked only when a non-nil Metrics is installed, and must not
-// allocate labels/strings/maps on the hot path when the NullMetrics is used.
+// Metrics 是低开销运行时计数器的可观测性钩子。钩子方法仅在安装了非 nil 的 Metrics
+// 时调用，且当使用 NullMetrics 时不得在热路径上分配 labels/strings/maps
 type Metrics interface {
-	// IncrConnection opens/closes a connection counter.
+	// IncrConnection 增加/减少连接计数器
 	IncrConnection(role uint8, delta int64)
-	// IncrAccepted increments the accept counter.
+	// IncrAccepted 增加接受计数器
 	IncrAccepted(delta int64)
-	// ObservePending reports the current aggregate pending bytes across loops.
+	// ObservePending 报告所有循环的当前聚合待发送字节数
 	ObservePending(bytes int64)
 }
 
-// NullMetrics is the default no-op metrics hook: all methods are inlined to
-// nothing, so the hot path pays zero cost when metrics are disabled.
+// NullMetrics 是默认的空操作 metrics 钩子：所有方法都被内联为空，因此在禁用
+// metrics 时热路径零开销
 type NullMetrics struct{}
 
 func (NullMetrics) IncrConnection(uint8, int64)  {}

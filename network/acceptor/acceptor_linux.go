@@ -15,21 +15,20 @@ import (
 	"gopoll/network/option"
 )
 
-// OnAccept is invoked by the Acceptor loop for each accepted client fd. The fd
-// is nonblocking and close-on-exec (from accept4 flags). Ownership of the fd
-// transfers to the callback; it must close or otherwise consume it on every
-// return path.
+// OnAccept 被 Acceptor 循环为每个接受的客户端 fd 调用。fd 是非阻塞且
+// close-on-exec 的（来自 accept4 标志）。fd 的所有权转移给回调；
+// 回调必须在每条返回路径上关闭或以其他方式消费它
 type OnAccept func(fd int, sa unix.Sockaddr) error
 
 type OnFatal func(error)
 
-// AcceptFunc is the signature of the accept(2) syscall used by the Acceptor. It
-// is exported so deterministic tests can inject a faulting accept.
+// AcceptFunc 是 Acceptor 使用的 accept(2) 系统调用的签名。导出此类型以便
+// 确定性测试可以注入故障 accept
 type AcceptFunc func(int, int) (int, unix.Sockaddr, error)
 
-// Config carries Acceptor wiring. OnFatal is the terminal-error hook used by
-// the Reactor; Accept (nil defaults to accept4) and the retry backoff bounds
-// are used by fault-injection tests.
+// Config 承载 Acceptor 的接线配置。OnFatal 是 Reactor 使用的
+// 终止错误钩子；Accept（nil 默认 accept4）和重试退避边界由故障注入
+// 测试使用
 type Config struct {
 	OnFatal   OnFatal
 	Accept    AcceptFunc
@@ -48,8 +47,8 @@ const (
 
 var (
 	createEventfdMu sync.RWMutex
-	// createEventfd is a test seam for eventfd creation failures. Tests replacing
-	// it must not run in parallel and must restore it before returning.
+	// createEventfd 是用于 eventfd 创建失败的测试接缝。替换它的测试
+	// 不能并行运行，且必须在返回前恢复它
 	createEventfd = unix.Eventfd
 )
 
@@ -59,11 +58,11 @@ func newEventfd() (int, error) {
 	return createEventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 }
 
-// Acceptor runs one accept loop against a listening socket fd. It uses
-// accept4(SOCK_NONBLOCK|SOCK_CLOEXEC) and parks on poll(2) over the listen fd
-// and an internal eventfd when no connections are pending.
+// Acceptor 针对监听 socket fd 运行一个 accept 循环。它使用
+// accept4(SOCK_NONBLOCK|SOCK_CLOEXEC)，当没有待处理连接时，
+// 在监听 fd 和内部 eventfd 上通过 poll(2) 阻塞等待。
 //
-// A Reactor owns one Acceptor and transfers each accepted fd to an EventLoop.
+// 一个 Reactor 拥有一个 Acceptor，并将每个已接受的 fd 传递给 EventLoop
 type Acceptor struct {
 	listenFD int
 	onAccept OnAccept
@@ -79,7 +78,7 @@ type Acceptor struct {
 	fatalOnce  sync.Once
 	finishOnce sync.Once
 
-	// Instance-local test seams allow deterministic lifecycle tests.
+	// 实例本地测试接缝允许确定性生命周期测试
 	wakeFD            func(int)
 	closeFD           func(int) error
 	accept            AcceptFunc
@@ -90,14 +89,14 @@ type Acceptor struct {
 	terminalErr       error
 }
 
-// New creates an Acceptor bound to listenFD. The Listener owns listenFD.
+// New 创建一个绑定到 listenFD 的 Acceptor。Listener 拥有 listenFD
 func New(listenFD int, onAccept OnAccept, opt option.ListenerOption) *Acceptor {
 	return NewWithConfig(listenFD, onAccept, opt, Config{})
 }
 
-// NewWithConfig reports terminal accept-loop failures via OnFatal without
-// calling back while holding Acceptor locks. Config.Accept (nil defaults to
-// accept4) and the retry backoff bounds support deterministic fault injection.
+// NewWithConfig 通过 OnFatal 报告终止性 accept 循环失败，且不在持有
+// Acceptor 锁时回调。Config.Accept（nil 默认 accept4）和重试退避边界
+// 支持确定性故障注入
 func NewWithConfig(listenFD int, onAccept OnAccept, opt option.ListenerOption, cfg Config) *Acceptor {
 	accept := cfg.Accept
 	if accept == nil {
@@ -127,9 +126,8 @@ func NewWithConfig(listenFD int, onAccept OnAccept, opt option.ListenerOption, c
 	}
 }
 
-// Start creates the wakeup eventfd and launches the accept loop. Start may be
-// attempted only once, including after a creation failure; the original eventfd
-// error is returned unchanged so the owner can clean up.
+// Start 创建唤醒 eventfd 并启动 accept 循环。Start 只能尝试一次，
+// 包括创建失败之后；原始 eventfd 错误会原样返回以便拥有者清理
 func (a *Acceptor) Start() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -158,9 +156,9 @@ func (a *Acceptor) Start() error {
 	return nil
 }
 
-// Stop establishes the stop request and then waits for the accept loop's
-// completion boundary. The accept-loop goroutine itself publishes that boundary
-// before any fatal callback is dispatched, so callback code may call Stop.
+// Stop 建立停止请求，然后等待 accept 循环的完成边界。accept 循环
+// goroutine 自身会在派发任何致命回调之前发布该边界，因此回调代码
+// 可以调用 Stop
 func (a *Acceptor) Stop() {
 	a.mu.Lock()
 	switch a.state {
@@ -182,8 +180,8 @@ func (a *Acceptor) Stop() {
 	<-stopDone
 }
 
-// Wait waits for loop termination and any terminal callback. Normal Stop has no
-// callback and returns immediately after the loop completion boundary.
+// Wait 等待循环终止和任何终止回调。正常 Stop 没有回调，
+// 在循环完成边界后立即返回
 func (a *Acceptor) Wait() {
 	<-a.stopDone
 }
@@ -240,7 +238,7 @@ func (a *Acceptor) loop(efd int) {
 			_ = unix.Close(fd)
 			continue
 		}
-		// Ownership transferred to onAccept. It must consume fd even on error.
+		// 所有权转移给 onAccept。它必须消费 fd，即使出错也不例外
 		_ = a.onAccept(fd, sa)
 	}
 }
@@ -332,7 +330,7 @@ func (a *Acceptor) awaitReadable(efd int) bool {
 }
 
 func applyAcceptedOptions(fd int, opt option.ListenerOption) error {
-	// TCP_NODELAY and SO_KEEPALIVE are TCP-only; skip them for UDS.
+	// TCP_NODELAY 和 SO_KEEPALIVE 仅适用于 TCP；UDS 则跳过
 	if opt.Network == "unix" || opt.Network == "unixpacket" {
 		return nil
 	}

@@ -15,8 +15,8 @@ import (
 	"gopoll/network/option"
 )
 
-// Listener wraps a nonblocking, close-on-exec listening socket and its resolved
-// address. Close is concurrent-safe and relinquishes the fd exactly once.
+// Listener 封装了一个非阻塞、close-on-exec 的监听 socket 及其解析后的地址。
+// Close 是并发安全的，且仅释放 fd 一次
 type Listener struct {
 	Addr net.Addr
 
@@ -24,10 +24,10 @@ type Listener struct {
 	fd int
 }
 
-// Listen creates a TCP IPv4 listening socket. The supported networks are "tcp"
-// and "tcp4". An empty address means ":0"; an empty host binds the IPv4
-// wildcard. Non-literal or non-IPv4 hosts are rejected because DNS and IPv6 are
-// outside this listener's current scope.
+// Listen 创建一个 TCP IPv4 监听 socket。支持的网络类型为 "tcp"
+// 和 "tcp4"。空地址表示 ":0"；空主机绑定 IPv4 通配地址。
+// 非字面量或非 IPv4 主机将被拒绝，因为 DNS 和 IPv6 不在本 listener
+// 当前范围内
 func Listen(opt option.ListenerOption) (*Listener, error) {
 	network := opt.Network
 	if network == "" {
@@ -107,9 +107,9 @@ func listenTCP4(opt option.ListenerOption) (*Listener, error) {
 	}, nil
 }
 
-// FD returns a borrowed listen socket fd for startup wiring, or -1 after Close.
-// The lease is valid only before the Acceptor starts and before concurrent Close;
-// FD is not a general concurrent-use ownership API. Listener retains ownership.
+// FD 返回借出的监听 socket fd 用于启动接线，Close 后返回 -1。
+// 此借用仅在 Acceptor 启动前和并发 Close 前有效；
+// FD 不是通用的并发使用所有权 API。Listener 保留所有权
 func (l *Listener) FD() int {
 	if l == nil {
 		return -1
@@ -124,7 +124,7 @@ func listenUnix(opt option.ListenerOption) (*Listener, error) {
 	if path == "" {
 		return nil, fmt.Errorf("%w: unix listener requires a non-empty socket path", neterr.ErrInvalidOption)
 	}
-	// Unlink stale socket file so bind does not fail with EADDRINUSE.
+	// 删除残留的 socket 文件，避免 bind 因 EADDRINUSE 失败
 	_ = os.Remove(path)
 
 	sockType := unix.SOCK_STREAM
@@ -164,8 +164,8 @@ func listenUnix(opt option.ListenerOption) (*Listener, error) {
 	}, nil
 }
 
-// Close relinquishes and closes the listen socket exactly once. Clearing fd
-// while holding the mutex prevents a later Close from closing a reused fd.
+// Close 恰好一次地放弃并关闭监听 socket。持有 mutex 时清除 fd
+// 可防止后续 Close 关闭已复用的 fd
 func (l *Listener) Close() error {
 	if l == nil {
 		return nil

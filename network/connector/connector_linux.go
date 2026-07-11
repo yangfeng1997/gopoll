@@ -1,9 +1,7 @@
 //go:build linux && amd64
 
-// Package connector creates non-blocking sockets and initiates connect(2)
-// without blocking the caller. It classifies the connect result so the owning
-// EventLoop can either register the fd for immediate I/O (already connected)
-// or for writability to await connect completion.
+// Package connector 创建非阻塞 socket 并发起 connect(2)，不阻塞调用者
+// 它对连接结果进行分类，使所属的 EventLoop 可以为即时 I/O（已连接）注册 fd，或为可写事件注册 fd 以等待连接完成
 package connector
 
 import (
@@ -17,29 +15,27 @@ import (
 	neterr "gopoll/network/internal/errors"
 )
 
-// Outcome classifies the result of a non-blocking connect attempt.
+// Outcome 分类非阻塞连接尝试的结果
 type Outcome uint8
 
 const (
-	// OutcomeInProgress means connect is in progress (EINPROGRESS); the fd is
-	// writable and EPOLLOUT will fire when connect completes (or fails).
+	// OutcomeInProgress 表示连接正在进行中（EINPROGRESS），fd 可写，EPOLLOUT 将在连接完成（或失败）时触发
 	OutcomeInProgress Outcome = iota
-	// OutcomeImmediate means the connect completed immediately (loopback).
+	// OutcomeImmediate 表示连接立即完成（loopback）
 	OutcomeImmediate
 )
 
-// Result holds the connected fd and the connect outcome.
+// Result 保存已连接的 fd 和连接结果
 type Result struct {
 	FD      int
 	Outcome Outcome
 }
 
-// CreateAndConnect creates a nonblocking, close-on-exec socket appropriate for
-// the network and initiates a non-blocking connect(2). The returned fd is owned
-// by the caller. On any error the fd is closed and a non-nil error returned.
+// CreateAndConnect 创建适用于该网络的非阻塞、close-on-exec socket，并发起非阻塞 connect(2)
+// 返回的 fd 归调用者所有，发生任何错误时 fd 会被关闭并返回非 nil 错误
 //
-// Supported networks: "tcp", "tcp4" (IPv4 stream), "unix" (AF_UNIX stream).
-// TCP_NODELAY is set on TCP sockets; UDS sockets are left with default options.
+// 支持的网络类型："tcp"、"tcp4"（IPv4 流）、"unix"（AF_UNIX 流）
+// TCP socket 会设置 TCP_NODELAY，UDS socket 保留默认选项
 func CreateAndConnect(network, address string) (*Result, error) {
 	switch network {
 	case "", "tcp", "tcp4":
@@ -105,10 +101,10 @@ func connectUnix(path string) (*Result, error) {
 	return &Result{FD: fd, Outcome: outcome}, nil
 }
 
-// attemptConnect issues a non-blocking connect and classifies the result.
-// EISCONN (already connected, rare on loopback) is treated as immediate.
-// EINPROGRESS means the connect is pending. EINTR is retried. Other errors
-// (ECONNREFUSED, ENETUNREACH, EADDRNOTAVAIL) fail immediately.
+// attemptConnect 发起非阻塞 connect 并对结果进行分类
+// EISCONN（已连接，在 loopback 上少见）视为即时完成
+// EINPROGRESS 表示连接正在进行，EINTR 会被重试
+// 其他错误（ECONNREFUSED、ENETUNREACH、EADDRNOTAVAIL）会立即失败
 func attemptConnect(fd int, sa unix.Sockaddr) (Outcome, error) {
 	for {
 		err := unix.Connect(fd, sa)
@@ -133,8 +129,8 @@ func attemptConnect(fd int, sa unix.Sockaddr) (Outcome, error) {
 	}
 }
 
-// SOError reads the pending socket error via SO_ERROR. A zero value means the
-// connect succeeded; a non-zero value is the connect failure errno.
+// SOError 通过 SO_ERROR 读取挂起的 socket 错误
+// 零值表示连接成功，非零值为连接失败的 errno
 func SOError(fd int) (int, error) {
 	return unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
 }

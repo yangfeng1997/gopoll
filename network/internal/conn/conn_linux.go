@@ -20,29 +20,26 @@ import (
 	"gopoll/network/timer"
 )
 
-// Callbacks is installed by the owning EventLoop. Conn invokes these callbacks
-// only from its owner path, except Submit which is the external gateway.
+// Callbacks 由所属的 EventLoop 安装。Conn 仅在 owner 路径中调用这些回调，
+// 但 Submit 是外部网关除外
 type Callbacks struct {
 	Submit       func(func()) error
 	EnableWrite  func(*Conn) error
 	DisableWrite func(*Conn) error
 	ResumeRead   func(*Conn) error
 	PauseRead  func(*Conn) error
-	// OnPendingDelta reports a change in this connection's pending bytes so the
-	// owning loop can maintain its aggregate load counter for load-aware
-	// scheduling. May be nil.
+	// OnPendingDelta 报告此连接的待发送字节变化，以便所属 loop 维护其聚合负载
+	// 计数器，用于负载感知调度。可为 nil
 	OnPendingDelta func(int64)
-	// ScheduleTimer arms a one-shot timer on the owning loop's TimingWheel and
-	// returns the entry (cancellable). May be nil when no connection timers are
-	// configured.
+	// ScheduleTimer 在所属 loop 的 TimingWheel 上设置一次性定时器，并
+	// 返回可取消的入口。未配置连接定时器时可为 nil
 	ScheduleTimer func(*Conn, uint64, timer.Callback) *timer.Entry
 	Close        func(*Conn, error) error
 }
 
-// Handle is the value delivered to application handlers. Its physical
-// representation contains only immutable identity metadata used to route
-// commands back to the owning EventLoop. It has no pointer, interface,
-// function, fd, codec, buffer, owner handle, or owner operation.
+// Handle 是传递给应用层处理器的值。其物理表示仅包含不可变的身份元数据，
+// 用于将命令路由回所属的 EventLoop。它不包含指针、接口、函数、fd、
+// codec、buffer、owner handle 或 owner 操作
 type Handle struct {
 	loopID     uint64
 	id         connection.ID
@@ -71,12 +68,11 @@ func (r Handle) WritePacket(cmd packet.CmdID, payload []byte) error {
 	})
 }
 
-// WriteDirect performs an inline write when the calling handler is on the
-// owning loop (activeConn matches this Handle). It falls back to the async
-// WritePacket path when called from any other context. No payload copy is done
-// on the inline path — the handler must ensure the payload remains valid until
-// WriteDirect returns (which it does, as OnPacket's PacketView is alive for the
-// handler's duration).
+// WriteDirect 当调用方 handler 在所属 loop 上时（activeConn 匹配此 Handle）
+// 执行内联写入。从其他上下文调用时回退到异步 WritePacket 路径。
+// 内联路径不做 payload 拷贝——handler 必须确保 payload 在 WriteDirect
+// 返回前保持有效（通常情况下是满足的，因为 OnPacket 的 PacketView 在
+// handler 执行期间一直存活）
 func (r Handle) WriteDirect(cmd packet.CmdID, payload []byte) error {
 	if owner := activeConn.Load(); owner != nil &&
 		owner.ID() == r.id &&
@@ -94,9 +90,9 @@ func (r Handle) Close() error {
 	})
 }
 
-// DrainClose requests a graceful close: stop reading, flush pending writes, then
-// close. It routes through the owning loop like Close; the owning loop's close
-// path observes the drain flag and flushes before releasing resources.
+// DrainClose 请求优雅关闭：停止读取、刷新待发送数据，然后关闭。
+// 它像 Close 一样通过所属 loop 路由；所属 loop 的关闭路径观察到 drain
+// 标志后在释放资源前执行刷新
 func (r Handle) DrainClose(timeout time.Duration) error {
 	return submitConn(r.loopID, r.id, r.generation, func(s *Conn) {
 		if !s.closeRequested.CompareAndSwap(false, true) {
@@ -109,12 +105,11 @@ func (r Handle) DrainClose(timeout time.Duration) error {
 	})
 }
 
-// DrainRequested reports whether the owning loop should flush pending writes
-// before closing.
+// DrainRequested 报告所属 loop 是否应在关闭前刷新待发送数据
 func (s *Conn) DrainRequested() bool { return s.drainRequested.Load() }
 
-// concreteCodecFor returns a typed *LengthFieldCodec if c is the default
-// codec, otherwise nil so hot-path callers fall back to the Codec interface.
+// concreteCodecFor 如果 c 是默认 codec 则返回类型化的 *LengthFieldCodec，
+// 否则返回 nil，使热路径调用方回退到 Codec 接口
 func concreteCodecFor(c codec.Codec) *codec.LengthFieldCodec {
 	if lfc, ok := c.(*codec.LengthFieldCodec); ok {
 		return lfc
@@ -122,8 +117,8 @@ func concreteCodecFor(c codec.Codec) *codec.LengthFieldCodec {
 	return nil
 }
 
-// Conn is the complete owner-only connection state. It never crosses the
-// internal package boundary and is never stored inside Handle.
+// Conn 是完整的 owner 专有连接状态。它永远不会跨越内部包边界，
+// 也不会存储在 Handle 中
 type Conn struct {
 	fd         int
 	loopID     uint64
@@ -131,10 +126,9 @@ type Conn struct {
 	generation connection.Generation
 	role       connection.Role
 	codec      codec.Codec
-	// concreteCodec is a typed shortcut to the codec when it is a
-	// *LengthFieldCodec (the default). Hot-path Decode/EncodeTo calls use
-	// this concrete method — no interface dispatching — falling back to the
-	// codec.Codec interface for custom (non-length-field) codecs.
+	// concreteCodec 是 codec 为 *LengthFieldCodec（默认）时的类型化快捷方式。
+	// 热路径 Decode/EncodeTo 调用使用此具体方法——无接口分发——对自定义
+	// （非长度字段）codec 回退到 codec.Codec 接口
 	concreteCodec *codec.LengthFieldCodec
 	inbound       buffer.InboundBuffer
 	outbound   buffer.OutboundBuffer
@@ -150,13 +144,13 @@ type Conn struct {
 	writeArmed   bool
 	readPaused   bool
 
-	// scratch is a per-connection reusable encode buffer. The owning loop encodes
-	// a frame into it via EncodeInto, then writes it with writeNonblocking. It
-	// grows once and is reused, so the steady-state encode path is zero-alloc.
+	// scratch 是每个连接的可复用编码缓冲区。所属 loop 通过 EncodeInto 将帧
+	// 编码到其中，然后用 writeNonblocking 写入。它增长一次并被复用，
+	// 因此稳态编码路径为零分配
 	scratch []byte
 
-	// Timer state (owner-only). Tick values are in TimingWheel ticks; the owning
-	// loop supplies the current tick via nowTick.
+	// 定时器状态（owner 专有）。tick 值以 TimingWheel 的 tick 为单位；所属
+	// loop 通过 nowTick 提供当前 tick
 	nowTick         func() uint64
 	lastReadTick    uint64
 	lastWriteTick   uint64
@@ -168,8 +162,7 @@ type Conn struct {
 	writeTimer      *timer.Entry
 }
 
-// New is an internal factory for a Conn and its Handle. Publish must be
-// called only after poller registration succeeds.
+// New 是 Conn 及其 Handle 的内部工厂。Publish 只能在 poller 注册成功后调用
 func New(fd int, loopID uint64, id connection.ID, gen connection.Generation, role connection.Role, cb Callbacks, c codec.Codec, opt option.NetworkOption) *Conn {
 	opt = opt.Normalize()
 	tickNanos := opt.Timer.Tick.Nanoseconds()
@@ -215,7 +208,7 @@ func (s *Conn) IsClosed() bool                    { return s.closed.Load() }
 func (s *Conn) PendingBytes() int                 { return int(s.pendingBytes.Load()) }
 func (s *Conn) WriteArmed() bool                  { return s.writeArmed }
 
-// Publish makes PendingBytes snapshots visible after poller registration.
+// Publish 在 poller 注册后使 PendingBytes 快照对外可见
 func (s *Conn) Publish() {
 	storePending(s.loopID, s.id, &s.pendingBytes)
 }
@@ -231,14 +224,14 @@ func (s *Conn) CloseDirect() bool {
 	return true
 }
 
-// cancelTimers cancels all armed connection timers. Owner-only.
+// cancelTimers 取消所有已设置的连接定时器。owner 专有
 func (s *Conn) cancelTimers() {
 	if s.loop.ScheduleTimer == nil && s.nowTick == nil {
 		return
 	}
-	// The owning loop's wheel.Cancel is reachable via a nil-safe path: timers
-	// are cancelled through the schedule callback's returned entries. We mark
-	// cancelled by clearing the nowTick so reschedule loops no-op.
+	// 所属 loop 的 wheel.Cancel 可通过 nil 安全路径访问：定时器通过 schedule
+	// 回调返回的入口取消。我们通过清除 nowTick 来标记已取消，
+	// 这样重调度循环会变为无操作
 	s.nowTick = nil
 	if s.idleTimer != nil {
 		s.idleTimer.Cancel()
@@ -259,10 +252,9 @@ func (s *Conn) appendOutbound(p []byte) {
 	s.applyWrite(len(p))
 }
 
-// applyWrite accounts for n newly-buffered outbound bytes: pending counters,
-// write-tick bookkeeping, and conn-level read-pause when crossing the high
-// watermark. Used by both appendOutbound (legacy copy path) and the direct
-// encode-into-outbound path in WritePacketDirect.
+// applyWrite 计入 n 个新缓冲的发送字节：pending 计数器、写 tick 记账，
+// 以及超过高水位时连接级别的读暂停。由 appendOutbound（传统拷贝路径）
+// 和 WritePacketDirect 中的直接编码到发送缓冲区路径共同使用
 func (s *Conn) applyWrite(n int) {
 	s.pendingBytes.Add(int64(n))
 	if s.loop.OnPendingDelta != nil {
@@ -286,7 +278,7 @@ func (s *Conn) consumeOutbound(n int) {
 	if s.loop.OnPendingDelta != nil {
 		s.loop.OnPendingDelta(-int64(n))
 	}
-	// Resume reads once pending drains below the low watermark.
+	// 一旦待发送数据降至低水位以下，恢复读取
 	if s.readPaused && s.lowWater > 0 && s.PendingBytes() <= s.lowWater {
 		_ = s.enableRead()
 	}
@@ -314,28 +306,26 @@ func (s *Conn) enableRead() error {
 	return nil
 }
 
-// ReadPaused reports whether reads are currently paused due to outbound
-// backpressure. It is owner-path state.
+// ReadPaused 报告是否因发送反压而暂停读取。它是 owner 路径状态
 func (s *Conn) ReadPaused() bool { return s.readPaused }
 
-// touchRead records the latest read activity tick for idle-timeout accounting.
+// touchRead 记录最近一次读取活动的 tick，用于空闲超时计算
 func (s *Conn) touchRead() {
 	if s.nowTick != nil {
 		s.lastReadTick = s.nowTick()
 	}
 }
 
-// touchWrite records the latest write activity tick for write-timeout
-// accounting.
+// touchWrite 记录最近一次写入活动的 tick，用于写超时计算
 func (s *Conn) touchWrite() {
 	if s.nowTick != nil {
 		s.lastWriteTick = s.nowTick()
 	}
 }
 
-// StartTimers arms the idle/heartbeat/write timers using the owning loop's
-// TimingWheel. It must be called on the owning loop after registration. The
-// loop provides nowTick (current wheel tick) and schedule (wheel.After).
+// StartTimers 使用所属 loop 的 TimingWheel 设置空闲/心跳/写定时器。
+// 必须在注册后从所属 loop 上调用。loop 提供 nowTick（当前轮 tick）
+// 和 schedule（wheel.After）
 func (s *Conn) StartTimers(nowTick func() uint64, schedule func(uint64, timer.Callback) *timer.Entry) {
 	s.nowTick = nowTick
 	if nowTick != nil {
@@ -362,7 +352,7 @@ func (s *Conn) checkIdle() {
 		_ = s.loop.Close(s, unix.Errno(unix.ETIMEDOUT))
 		return
 	}
-	// Reschedule for the remaining idle window.
+	// 为剩余的空闲窗口重新调度
 	next := s.idleTimeout - (now - s.lastReadTick)
 	if next == 0 {
 		next = 1
@@ -374,7 +364,7 @@ func (s *Conn) fireHeartbeat() {
 	if s.closed.Load() {
 		return
 	}
-	// Heartbeat sends a no-op keepalive frame so the peer sees traffic; reschedules.
+	// 心跳发送一个无操作保活帧，让对端感知流量；然后重新调度
 	_ = s.WritePacketDirect(0, nil)
 	if s.heartbeatEvery > 0 && s.loop.ScheduleTimer != nil {
 		s.heartbeatTimer = s.loop.ScheduleTimer(s, s.heartbeatEvery, s.fireHeartbeat)
@@ -387,14 +377,14 @@ func (s *Conn) checkWriteTimeout() {
 	}
 	now := s.nowTick()
 	if s.outbound.Empty() {
-		// No pending writes; reschedule and wait for the next enqueue to reset.
+		// 无待发送数据；重新调度并等待下一次入队以重置
 		if s.loop.ScheduleTimer != nil {
 			s.writeTimer = s.loop.ScheduleTimer(s, s.writeTimeout, s.checkWriteTimeout)
 		}
 		return
 	}
 	if now-s.lastWriteTick >= s.writeTimeout {
-		// Flush a final attempt, then close.
+		// 最后一次尝试刷新，然后关闭
 		_, _ = s.Flush(256 * 1024)
 		_ = s.loop.Close(s, unix.Errno(unix.ETIMEDOUT))
 		return
@@ -418,13 +408,12 @@ func (s *Conn) WritePacketDirect(cmd packet.CmdID, payload []byte) error {
 	} else {
 		encodedLen = s.codec.EncodedLen(len(payload))
 	}
-	// Pre-encode hard-limit check: reject before doing any work so no rollback
-	// of a partially-encoded frame is needed.
+	// 编码前硬限制检查：在工作之前拒绝，避免需要回滚部分编码的帧
 	if s.watermark.Check(s.PendingBytes()+encodedLen) == backpressure.HardLimitExceeded {
 		return neterr.ErrClosed
 	}
-	// Encode into reusable scratch. EncodeTo is a concrete method call
-	// (no interface boxing) — it grows scratch once, then reuses it.
+	// 编码到可复用的 scratch 中。EncodeTo 是具体方法调用
+	// （无接口装箱）——它增长 scratch 一次，然后复用
 	var n int
 	if s.concreteCodec != nil {
 		n = s.concreteCodec.EncodeTo(&s.scratch, cmd, payload)
@@ -436,11 +425,11 @@ func (s *Conn) WritePacketDirect(cmd packet.CmdID, payload []byte) error {
 	}
 	encoded := s.scratch[:n]
 	if !s.outbound.Empty() {
-		// Prior pending data: this frame queues behind it.
+		// 有先前的待发送数据：此帧排在其后
 		s.appendOutbound(encoded)
 		return s.ensureWriteInterest()
 	}
-	// Outbound was empty: direct-write the scratch buffer to the fd.
+	// 发送缓冲区为空：直接将 scratch 缓冲区写入 fd
 	n, err := writeNonblocking(s.fd, encoded)
 	if err != nil {
 		return err
@@ -526,15 +515,15 @@ func writeNonblocking(fd int, p []byte) (int, error) {
 	}
 }
 
-// writevNonblocking writes the gathered slices in a single writev(2) syscall,
-// batching frame-sized blocks instead of issuing one write per frame. Like
-// writeNonblocking it treats EAGAIN as a zero-byte (non-error) result.
+// writevNonblocking 在单个 writev(2) 系统调用中写入聚合的切片，
+// 批量处理帧大小的块，而不是每个帧发一次 write。与 writeNonblocking
+// 类似，它将 EAGAIN 视为零字节（非错误）结果
 func writevNonblocking(fd int, slices [][]byte) (int, error) {
 	if len(slices) == 0 {
 		return 0, nil
 	}
-	// Drop empty trailing slices; writev tolerates zero-length iovecs but
-	// trimming keeps the count within the kernel limit.
+	// 丢弃尾部空切片；writev 容忍零长度 iovec，但裁剪可保持数量
+	// 在内核限制之内
 	kept := slices[:0]
 	for _, s := range slices {
 		if len(s) > 0 {
@@ -572,7 +561,7 @@ func (s *Conn) ReadAndDispatch(h handler.Handler, scratch []byte, budgetBytes, m
 	}
 	readBytes, packets := 0, 0
 	for {
-		// Phase 1: drain buffered leftover from the inbound buffer.
+		// 阶段 1：排空入站缓冲区中已缓冲的残留数据
 		for packets < maxPackets {
 			res, err := s.decodeFast(s.inbound.Bytes())
 			if err != nil {
@@ -606,9 +595,9 @@ func (s *Conn) ReadAndDispatch(h handler.Handler, scratch []byte, budgetBytes, m
 		if n > 0 {
 			readBytes += n
 			s.touchRead()
-			// Zero-copy fast path: when the inbound buffer is empty (no
-			// partial frame from a prior read), decode directly from the
-			// scratch buffer; only leftover bytes are copied to inbound.
+			// 零拷贝快速路径：当入站缓冲区为空（之前读取没有残留
+			// 不完整帧）时，直接从 scratch 缓冲区解码；
+			// 仅将剩余字节拷贝到入站缓冲区
 			if len(s.inbound.Bytes()) == 0 {
 				data := scratch[:n]
 				for packets < maxPackets {
@@ -633,9 +622,8 @@ func (s *Conn) ReadAndDispatch(h handler.Handler, scratch []byte, budgetBytes, m
 					s.inbound.Append(data)
 				}
 			} else {
-				// Frame-spanning: inbound has a partial frame head; append
-				// the new data so a complete frame can be decoded next
-				// iteration.
+				// 跨帧情况：入站缓冲区中有不完整的帧头；
+				// 追加新数据，以便下次迭代能解码出完整帧
 				s.inbound.Append(scratch[:n])
 			}
 		}

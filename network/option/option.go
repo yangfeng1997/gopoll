@@ -47,13 +47,12 @@ type ConnectionOption struct {
 	ReadBudget        int
 	WriteBudget       int
 	MaxPacketsPerRead int
-	// IdleTimeout closes a connection that has seen no read activity for this
-	// duration. Zero disables the idle timeout.
+	// IdleTimeout 关闭在此时间段内无读活动的连接。零值禁用空闲超时
 	IdleTimeout time.Duration
-	// HeartbeatInterval schedules a periodic heartbeat callback. Zero disables.
+	// HeartbeatInterval 安排周期性心跳回调。零值禁用
 	HeartbeatInterval time.Duration
-	// WriteTimeout closes a connection whose pending writes have not fully
-	// flushed within this duration since the last write enqueue. Zero disables.
+	// WriteTimeout 关闭自上次写入入队以来在此时间段内待写数据
+	// 未完全刷新的连接。零值禁用
 	WriteTimeout time.Duration
 }
 
@@ -66,8 +65,8 @@ type BufferOption struct {
 	BlockSize       int
 }
 
-// CodecFactory creates a codec.Codec from BufferOption settings. The owning
-// EventLoop calls the factory once per established connection.
+// CodecFactory 从 BufferOption 设置创建 codec.Codec。所属的 EventLoop
+// 在每个已建立的连接上调用该工厂一次
 type CodecFactory func(BufferOption) codec.Codec
 
 type CodecOption struct {
@@ -94,11 +93,11 @@ type SchedulerOption struct {
 
 type ObservabilityOption struct {
 	EnableMetrics bool
-	// Logger receives startup/shutdown/error messages. nil defaults to a stderr
-	// logger; hot paths never log. Benchmarks should install NullLogger.
+	// Logger 接收启动/关闭/错误消息。nil 默认使用 stderr 日志器；
+	// 热路径从不记录日志。基准测试应安装 NullLogger
 	Logger logging.Logger
-	// Metrics is the low-overhead runtime counter hook. nil defaults to
-	// NullMetrics (zero hot-path cost).
+	// Metrics 是低开销运行时计数器钩子。nil 默认使用 NullMetrics
+	//（热路径零开销）
 	Metrics logging.Metrics
 }
 
@@ -161,8 +160,8 @@ func (o NetworkOption) Normalize() NetworkOption {
 	if o.Buffer.MaxFrameSize <= 0 {
 		o.Buffer.MaxFrameSize = o.Buffer.MaxPacketSize
 	}
-	// MaxFrameSize must not exceed MaxPacketSize. If a user explicitly sets a
-	// larger frame size, clamp it down to keep envelope/frame semantics consistent.
+	// MaxFrameSize 不能超过 MaxPacketSize。如果用户显式设置了更大的
+	// 帧大小，将其截断以保持信封/帧语义一致
 	if o.Buffer.MaxFrameSize > o.Buffer.MaxPacketSize {
 		o.Buffer.MaxFrameSize = o.Buffer.MaxPacketSize
 	}
@@ -185,7 +184,7 @@ func (o NetworkOption) Normalize() NetworkOption {
 			o.Backpressure.ConnHighWatermark = DefaultConnHighWatermark
 		}
 		if o.Backpressure.ConnLowWatermark <= 0 {
-			// Default low watermark is half of high (after high is normalized).
+			// 默认低水位线为高水位线的一半（在高水位线标准化之后）
 			o.Backpressure.ConnLowWatermark = o.Backpressure.ConnHighWatermark / 2
 		}
 		if o.Backpressure.ConnLowWatermark > o.Backpressure.ConnHighWatermark {

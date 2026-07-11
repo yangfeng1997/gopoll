@@ -11,10 +11,9 @@ import (
 
 const lengthFieldHeaderSize = 6
 
-// LengthFieldCodec implements a simple 4-byte big-endian length prefix followed
-// by a 2-byte command ID and variable-length payload. It enforces two
-// independent limits: maxPacketSize guards the full encoded envelope (4+frameLen),
-// and maxFrameSize guards the decoded frame length field value.
+// LengthFieldCodec 实现简单的 4 字节大端长度前缀 + 2 字节命令 ID +
+// 变长有效载荷。它强制实施两个独立限制：maxPacketSize 保护完整编码
+// 信封（4+frameLen），maxFrameSize 保护解码后的帧长度字段值
 type LengthFieldCodec struct {
 	maxPacketSize int
 	maxFrameSize  int
@@ -63,14 +62,13 @@ func (c *LengthFieldCodec) Encode(cmd packet.CmdID, payload []byte) ([]byte, err
 	return out, nil
 }
 
-// EncodedLen returns 4 (length prefix) + 2 (cmd) + payloadLen.
+// EncodedLen 返回 4（长度前缀）+ 2（cmd）+ payloadLen
 func (c *LengthFieldCodec) EncodedLen(payloadLen int) int {
 	return 4 + 2 + payloadLen
 }
 
-// EncodeInto writes the length prefix, command id, and payload directly into w's
-// backing store, returning the encoded length. It allocates only when w must
-// grow into a fresh (non-pooled) block.
+// EncodeInto 将长度前缀、命令 ID 和有效载荷直接写入 w 的底层存储，
+// 返回编码后的长度。仅在 w 需要扩容到新的（非池化）块时才分配
 func (c *LengthFieldCodec) EncodeInto(w FrameWriter, cmd packet.CmdID, payload []byte) (int, error) {
 	frameLen := 2 + len(payload)
 	if frameLen > c.maxPacketSize {
@@ -84,10 +82,10 @@ func (c *LengthFieldCodec) EncodeInto(w FrameWriter, cmd packet.CmdID, payload [
 	return total, nil
 }
 
-// EncodeTo encodes into *dst, which is grown once and reused on subsequent
-// calls. The returned int is the encoded length (always ≥6). Unlike EncodeInto,
-// this is a concrete method receiving a *[]byte with no interface boxing, so
-// it is the zero-alloc fast path for per-connection scratch buffers.
+// EncodeTo 编码到 *dst 中，首次扩容后即可在后续调用中复用。
+// 返回值 int 是编码后的长度（始终 >= 6）。与 EncodeInto 不同，
+// 这是接收 *[]byte 的具体方法，无接口装箱，因此是每个连接临时缓冲区
+// 的零分配快速路径
 func (c *LengthFieldCodec) EncodeTo(dst *[]byte, cmd packet.CmdID, payload []byte) int {
 	frameLen := 2 + len(payload)
 	if frameLen > c.maxPacketSize {

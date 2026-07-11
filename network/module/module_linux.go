@@ -1,9 +1,7 @@
 //go:build linux && amd64
 
-// Package module provides the NetworkModule lifecycle container that owns a
-// Reactor and drives it through Init/AfterInit/BeforeShutdown/Shutdown. It is
-// the integration point for an external application lifecycle owner; the
-// public stable API lives in package gopoll/network/api.
+// Package module 提供 NetworkModule 生命周期容器，它拥有 Reactor 并通过 Init/AfterInit/BeforeShutdown/Shutdown 驱动它
+// 这是外部应用程序生命周期管理者的集成点，公开的稳定 API 位于 gopoll/network/api 包
 package module
 
 import (
@@ -18,7 +16,7 @@ import (
 	"gopoll/network/reactor"
 )
 
-// Conn describes the NetworkModule lifecycle state.
+// Conn 描述 NetworkModule 的生命周期状态
 type Conn uint8
 
 const (
@@ -29,10 +27,9 @@ const (
 	StateShutdown
 )
 
-// NetworkModule owns a Reactor and drives it through a deterministic
-// lifecycle. It is safe for the application lifecycle owner to call the
-// lifecycle methods from a single goroutine; Shutdown/Wait are also safe to
-// call concurrently as a reentrant shutdown trigger from within a handler.
+// NetworkModule 拥有 Reactor 并通过确定性的生命周期驱动它
+// 应用程序生命周期管理者从单个 goroutine 调用生命周期方法是安全的
+// Shutdown/Wait 也可以在 handler 内部作为可重入的关闭触发器并发调用
 type NetworkModule struct {
 	opt     option.NetworkOption
 	handler handler.Handler
@@ -43,13 +40,13 @@ type NetworkModule struct {
 	addr  net.Addr
 }
 
-// New constructs a NetworkModule. The option is normalized; the handler drives
-// all connection events. Listen/Init must be called before the module serves.
+// New 构造一个 NetworkModule，option 会被规范化，handler 驱动所有连接事件
+// 在模块开始服务之前必须调用 Listen/Init
 func New(opt option.NetworkOption, h handler.Handler) *NetworkModule {
 	return &NetworkModule{opt: opt, handler: h}
 }
 
-// Init validates configuration and constructs the Reactor without starting it.
+// Init 验证配置并构造 Reactor，但不启动它
 func (m *NetworkModule) Init() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -64,8 +61,7 @@ func (m *NetworkModule) Init() error {
 	return nil
 }
 
-// AfterInit starts listening and accepting. It transitions the module to
-// Running and returns the bound address.
+// AfterInit 开始监听和接受连接，将模块状态转换为 Running 并返回绑定地址
 func (m *NetworkModule) AfterInit() (net.Addr, error) {
 	m.mu.Lock()
 	if m.state != StateInited {
@@ -84,8 +80,8 @@ func (m *NetworkModule) AfterInit() (net.Addr, error) {
 	return addr, nil
 }
 
-// BeforeShutdown stops accepting new connections and begins draining existing
-// ones. It is non-blocking; call Shutdown to release resources.
+// BeforeShutdown 停止接受新连接并开始排空现有连接
+// 它是非阻塞的，调用 Shutdown 来释放资源
 func (m *NetworkModule) BeforeShutdown() error {
 	m.mu.Lock()
 	if m.state != StateRunning {
@@ -101,8 +97,8 @@ func (m *NetworkModule) BeforeShutdown() error {
 	return nil
 }
 
-// Shutdown releases all resources. It is idempotent and non-blocking; call Wait
-// to block for completion. Safe to call from within a handler (reentrant).
+// Shutdown 释放所有资源，它是幂等的且非阻塞的
+// 调用 Wait 可阻塞等待完成，可在 handler 内部安全调用（可重入）
 func (m *NetworkModule) Shutdown() error {
 	m.mu.Lock()
 	if m.state == StateShutdown {
@@ -118,7 +114,7 @@ func (m *NetworkModule) Shutdown() error {
 	return nil
 }
 
-// Wait blocks until shutdown completes and returns the aggregate reactor error.
+// Wait 阻塞直到关闭完成，返回聚合后的 reactor 错误
 func (m *NetworkModule) Wait() error {
 	m.mu.Lock()
 	r := m.r
@@ -129,7 +125,7 @@ func (m *NetworkModule) Wait() error {
 	return r.Wait()
 }
 
-// Dial initiates an outbound connection; see Reactor.Dial.
+// Dial 发起出站连接，参见 Reactor.Dial
 func (m *NetworkModule) Dial(network, address string, h handler.Handler, timeout time.Duration, onConnect func(handler.Connection, error)) error {
 	m.mu.Lock()
 	r := m.r
@@ -140,14 +136,14 @@ func (m *NetworkModule) Dial(network, address string, h handler.Handler, timeout
 	return r.Dial(network, address, h, timeout, onConnect)
 }
 
-// Addr returns the bound listening address, or nil before AfterInit.
+// Addr 返回绑定的监听地址，AfterInit 之前返回 nil
 func (m *NetworkModule) Addr() net.Addr {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.addr
 }
 
-// Conn returns the current lifecycle state.
+// Conn 返回当前生命周期状态
 func (m *NetworkModule) Conn() Conn {
 	m.mu.Lock()
 	defer m.mu.Unlock()

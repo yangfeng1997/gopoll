@@ -9,42 +9,34 @@ import (
 	"gopoll/network/packet"
 )
 
-// Connection is the per-connection surface a Handler may use to write back to
-// the peer or close the connection. It is the public, cross-goroutine-safe
-// view of a connection; concrete implementations route mutations through the
-// owning EventLoop (Submit) so that handler code never has to reason about
-// caller goroutine identity.
+// Connection 是 Handler 可用于向对端回写或关闭连接的每连接接口
+// 它是连接的公开的、跨 goroutine 安全的视图，具体实现将变更路由至所属 EventLoop（Submit）
+// 这样 handler 代码永远不需要关心调用者 goroutine 的身份
 type Connection interface {
 	ID() connection.ID
 	Generation() connection.Generation
 	Role() connection.Role
 	PendingBytes() int
-	// WritePacket encodes cmd+payload via the connection's codec and writes the
-	// full frame to the peer. It is safe to call from any goroutine, including
-	// from within OnPacket running on the owning loop. Implementations must
-	// serialize concurrent writes so frames are never interleaved.
+	// WritePacket 通过连接编解码器将 cmd+payload 编码，并将完整帧写入对端
+	// 可以从任意 goroutine 安全调用，包括在所属 loop 上运行的 OnPacket 中
+	// 实现必须对并发写入进行序列化，以确保帧不会交错
 	WritePacket(cmd packet.CmdID, payload []byte) error
-	// WriteDirect writes a frame inline, without submitting a task to the
-	// owning loop. It is only safe to call from within an OnPacket handler (the
-	// owning loop goroutine, during dispatch); for cross-goroutine writes, use
-	// WritePacket. WriteDirect performs no payload copy — the caller must ensure
-	// the payload is valid for the duration of the call (it is consumed before
-	// WriteDirect returns).
+	// WriteDirect 内联写入帧，不向所属 loop 提交任务
+	// 仅在 OnPacket handler 内部（所属 loop goroutine 分发期间）调用是安全的
+	// 跨 goroutine 写入请使用 WritePacket
+	// WriteDirect 不会复制 payload，调用者必须确保 payload 在调用期间有效（在 WriteDirect 返回前已被消费）
 	WriteDirect(cmd packet.CmdID, payload []byte) error
-	// Close shuts the connection down. It is safe to call from any goroutine
-	// and must be idempotent.
+	// Close 关闭连接，可从任意 goroutine 安全调用，且必须是幂等的
 	Close() error
-	// DrainClose stops reading, attempts to flush pending writes within timeout,
-	// then closes the connection. It is safe to call from any goroutine.
+	// DrainClose 停止读取，在超时时间内尝试刷新待发送数据，然后关闭连接
+	// 可从任意 goroutine 安全调用
 	DrainClose(timeout time.Duration) error
 }
 
-// Handler processes connection lifecycle events and decoded packets. All
-// methods are invoked on the connection's owning EventLoop. OnOpen fires
-// exactly once after registration succeeds; OnClose fires exactly once after
-// the connection's resources are released. The PacketView passed to OnPacket
-// aliases the inbound read buffer and is only valid for the duration of the
-// call.
+// Handler 处理连接生命周期事件和解码后的消息
+// 所有方法均在连接所属的 EventLoop 上调用
+// OnOpen 在注册成功后恰好触发一次，OnClose 在连接资源释放后恰好触发一次
+// 传递给 OnPacket 的 PacketView 是入站读缓冲区的别名，仅在调用期间有效
 type Handler interface {
 	OnOpen(Connection)
 	OnPacket(Connection, packet.PacketView)
@@ -52,19 +44,18 @@ type Handler interface {
 	OnError(Connection, error)
 }
 
-// HandlerFunc is a function adapter for Handler's OnPacket event. OnOpen,
-// OnClose, and OnError are no-ops, letting callers implement only the event
-// they care about.
+// HandlerFunc 是 Handler 的 OnPacket 事件的函数适配器
+// OnOpen、OnClose 和 OnError 为空操作，让调用者只实现自己关心的事件
 type HandlerFunc func(Connection, packet.PacketView)
 
-// OnPacket calls f(c, p) so HandlerFunc satisfies Handler.
+// OnPacket 调用 f(c, p)，使 HandlerFunc 满足 Handler 接口
 func (f HandlerFunc) OnPacket(c Connection, p packet.PacketView) { f(c, p) }
 
-// OnOpen is a no-op default for HandlerFunc.
+// OnOpen 是 HandlerFunc 的默认空操作
 func (f HandlerFunc) OnOpen(Connection) {}
 
-// OnClose is a no-op default for HandlerFunc.
+// OnClose 是 HandlerFunc 的默认空操作
 func (f HandlerFunc) OnClose(Connection, error) {}
 
-// OnError is a no-op default for HandlerFunc.
+// OnError 是 HandlerFunc 的默认空操作
 func (f HandlerFunc) OnError(Connection, error) {}
