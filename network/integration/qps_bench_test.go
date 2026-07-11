@@ -3,8 +3,9 @@
 package integration
 
 import (
-	"io"
+	"fmt"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,56 +17,103 @@ import (
 	"gopoll/network/reactor"
 )
 
-// BenchmarkQPSMultiConnFanOut measures aggregate echo QPS with concurrent
-// connections, each doing ping-pong. Allocate enough loops (4) to distribute
-// the load. Use b.ReportMetric to surface ops/sec directly.
-func BenchmarkQPSMultiConnFanOut(b *testing.B) {
+func benchQPS(t testing.TB, network, addr string, loops, conns int, dur time.Duration) (qps float64) {
 	opt := option.DefaultNetworkOption().Normalize()
-	opt.EventLoop.NumEventLoop = 4
-	opt.Listener.Network = "tcp"
-	opt.Listener.Address = "127.0.0.1:0"
+	opt.EventLoop.NumEventLoop = loops
+	opt.Listener.Network = network
+	opt.Listener.Address = addr
 	r := reactor.New(opt, handler.HandlerFunc(func(c handler.Connection, p packet.PacketView) {
 		_ = c.WriteDirect(p.CmdID, p.Payload)
 	}))
-	addr, err := r.Listen()
+	listenAddr, err := r.Listen()
 	if err != nil {
-		b.Fatalf("Listen: %v", err)
+		t.Fatalf("Listen: %v", err)
 	}
-	b.Cleanup(func() { _ = r.GracefulShutdown(); _ = r.Wait() })
+	dialAddr := listenAddr.String()
+	if ua, ok := listenAddr.(*net.UnixAddr); ok {
+		dialAddr = ua.Name
+	}
+	defer func() { _ = r.GracefulShutdown(); _ = r.Wait() }()
+	if network == "unix" {
+		defer os.Remove(addr)
+	}
 
-	const conns = 64
 	frame := encodeFrame(1, []byte("ping"))
-	respSize := len(frame)
-
-	connsL := make([]net.Conn, conns)
+	respSz := len(frame)
+	clients := make([]net.Conn, conns)
 	for i := 0; i < conns; i++ {
-		c, err := net.DialTimeout("tcp", addr.String(), 2*time.Second)
+		c, err := net.DialTimeout(network, dialAddr, 5*time.Second)
 		if err != nil {
-			b.Fatalf("Dial %d: %v", i, err)
+			t.Fatalf("Dial %d: %v", i, err)
 		}
-		connsL[i] = c
+		clients[i] = c
 	}
+	defer func() {
+		for _, c := range clients {
+			_ = c.Close()
+		}
+	}()
 
+	var ops atomic.Int64
+	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	var totalOps atomic.Int64
-	b.ReportAllocs()
-	b.ResetTimer()
 	wg.Add(conns)
 	for i := 0; i < conns; i++ {
-		go func(idx int) {
+		go func(c net.Conn) {
 			defer wg.Done()
-			conn := connsL[idx]
-			resp := make([]byte, respSize)
-			for j := 0; j < b.N; j++ {
-				conn.Write(frame)
-				io.ReadFull(conn, resp)
+			buf := make([]byte, respSz)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				c.Write(frame)
+				readFull(c, buf)
+				ops.Add(1)
 			}
-			totalOps.Add(int64(b.N))
-		}(i)
+		}(clients[i])
 	}
+
+	time.Sleep(dur)
+	close(stop)
 	wg.Wait()
-	b.ReportMetric(float64(totalOps.Load())/b.Elapsed().Seconds(), "qps")
-	for _, c := range connsL {
-		_ = c.Close()
-	}
+
+	qps = float64(ops.Load()) / dur.Seconds()
+	fmt.Printf("%-4s loops=%-2d conns=%-4d dur=%.0fs  qps=%9.0f  qps_per_loop=%7.0f  qps_per_conn=%6.0f\n", network, loops, conns, dur.Seconds(), qps, qps/float64(loops), qps/float64(conns))
+	return
 }
+
+func benchTCPQPS(t testing.TB, loops, conns int, dur time.Duration) float64 {
+	return benchQPS(t, "tcp", "127.0.0.1:0", loops, conns, dur)
+}
+func benchUDSQPS(t testing.TB, loops, conns int, dur time.Duration) float64 {
+	return benchQPS(t, "unix", fmt.Sprintf("/tmp/gopoll-qps-uds-%d.sock", time.Now().UnixNano()), loops, conns, dur)
+}
+
+func readFull(c net.Conn, buf []byte) (int, error) {
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	read := 0
+	for read < len(buf) {
+		n, err := c.Read(buf[read:])
+		read += n
+		if err != nil {
+			return read, err
+		}
+	}
+	return read, nil
+}
+
+// --- TCP QPS ---
+func BenchmarkQPS_TCP_1L_1C(b *testing.B)     { benchTCPQPS(b, 1, 1, 2*time.Second) }
+func BenchmarkQPS_TCP_4L_64C(b *testing.B)    { benchTCPQPS(b, 4, 64, 2*time.Second) }
+func BenchmarkQPS_TCP_4L_256C(b *testing.B)   { benchTCPQPS(b, 4, 256, 2*time.Second) }
+func BenchmarkQPS_TCP_4L_1024C(b *testing.B)  { benchTCPQPS(b, 4, 1024, 2*time.Second) }
+func BenchmarkQPS_TCP_8L_1024C(b *testing.B)  { benchTCPQPS(b, 8, 1024, 2*time.Second) }
+
+// --- UDS QPS ---
+func BenchmarkQPS_UDS_1L_1C(b *testing.B)     { benchUDSQPS(b, 1, 1, 2*time.Second) }
+func BenchmarkQPS_UDS_4L_64C(b *testing.B)    { benchUDSQPS(b, 4, 64, 2*time.Second) }
+func BenchmarkQPS_UDS_4L_256C(b *testing.B)   { benchUDSQPS(b, 4, 256, 2*time.Second) }
+func BenchmarkQPS_UDS_4L_1024C(b *testing.B)  { benchUDSQPS(b, 4, 1024, 2*time.Second) }
+func BenchmarkQPS_UDS_8L_1024C(b *testing.B)  { benchUDSQPS(b, 8, 1024, 2*time.Second) }
