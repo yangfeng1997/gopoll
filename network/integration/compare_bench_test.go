@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"gopoll/network/connection"
 	"context"
 	"io"
 	"net"
@@ -13,7 +14,6 @@ import (
 	"github.com/cloudwego/netpoll"
 	gnet "github.com/panjf2000/gnet/v2"
 
-	"gopoll/network/handler"
 	"gopoll/network/option"
 	"gopoll/network/packet"
 	"gopoll/network/reactor"
@@ -90,7 +90,7 @@ func startGopollEcho(b *testing.B, port int) *reactor.Reactor {
 	opt.EventLoop.NumEventLoop = 1
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:" + strconv.Itoa(port)
-	r := reactor.New(opt, handler.HandlerFunc(func(c handler.Connection, p packet.PacketView) {
+	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WriteDirect(p.CmdID, p.Payload)
 	}))
 	if _, err := r.Listen(); err != nil {

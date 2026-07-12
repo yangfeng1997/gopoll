@@ -5,36 +5,20 @@ package acceptor
 import (
 	"errors"
 	"fmt"
+	neterr "gopoll/network/errors"
+	"gopoll/network/option"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
-
-	neterr "gopoll/network/internal/errors"
-	"gopoll/network/option"
 )
 
-// OnAccept 被 Acceptor 循环为每个接受的客户端 fd 调用。fd 是非阻塞且
-// close-on-exec 的（来自 accept4 标志）。fd 的所有权转移给回调；
-// 回调必须在每条返回路径上关闭或以其他方式消费它
+// OnAccept 在每次 accept 成功时调用，接收 fd 所有权
+// fd 来自 accept4(SOCK_NONBLOCK|SOCK_CLOEXEC)，回调负责关闭/消费
 type OnAccept func(fd int, sa unix.Sockaddr) error
 
 type OnFatal func(error)
-
-// AcceptFunc 是 Acceptor 使用的 accept(2) 系统调用的签名。导出此类型以便
-// 确定性测试可以注入故障 accept
-type AcceptFunc func(int, int) (int, unix.Sockaddr, error)
-
-// Config 承载 Acceptor 的接线配置。OnFatal 是 Reactor 使用的
-// 终止错误钩子；Accept（nil 默认 accept4）和重试退避边界由故障注入
-// 测试使用
-type Config struct {
-	OnFatal   OnFatal
-	Accept    AcceptFunc
-	RetryBase time.Duration
-	RetryMax  time.Duration
-}
 
 type lifecycleState uint8
 
@@ -47,8 +31,7 @@ const (
 
 var (
 	createEventfdMu sync.RWMutex
-	// createEventfd 是用于 eventfd 创建失败的测试接缝。替换它的测试
-	// 不能并行运行，且必须在返回前恢复它
+	// createEventfd 是 eventfd 创建的测试接缝，替换后不能并行运行且须在返回前恢复
 	createEventfd = unix.Eventfd
 )
 
@@ -58,11 +41,8 @@ func newEventfd() (int, error) {
 	return createEventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 }
 
-// Acceptor 针对监听 socket fd 运行一个 accept 循环。它使用
-// accept4(SOCK_NONBLOCK|SOCK_CLOEXEC)，当没有待处理连接时，
-// 在监听 fd 和内部 eventfd 上通过 poll(2) 阻塞等待。
-//
-// 一个 Reactor 拥有一个 Acceptor，并将每个已接受的 fd 传递给 EventLoop
+// Acceptor 针对监听 fd 运行 accept4 循环，通过 poll(2) 在 listenFD+eventfd 上阻塞
+// 一个 Server 拥有一个 Acceptor，每个接受的 fd 交给 EventLoop
 type Acceptor struct {
 	listenFD int
 	onAccept OnAccept
@@ -78,10 +58,9 @@ type Acceptor struct {
 	fatalOnce  sync.Once
 	finishOnce sync.Once
 
-	// 实例本地测试接缝允许确定性生命周期测试
 	wakeFD            func(int)
 	closeFD           func(int) error
-	accept            AcceptFunc
+	accept            func(int, int) (int, unix.Sockaddr, error)
 	retryBase         time.Duration
 	retryMax          time.Duration
 	beforeAccept      func()
@@ -89,28 +68,26 @@ type Acceptor struct {
 	terminalErr       error
 }
 
-// New 创建一个绑定到 listenFD 的 Acceptor。Listener 拥有 listenFD
+// New 创建一个绑定到 listenFD 的 Acceptor，Listener 拥有 listenFD
 func New(listenFD int, onAccept OnAccept, opt option.ListenerOption) *Acceptor {
 	return NewWithConfig(listenFD, onAccept, opt, Config{})
 }
 
-// NewWithConfig 通过 OnFatal 报告终止性 accept 循环失败，且不在持有
-// Acceptor 锁时回调。Config.Accept（nil 默认 accept4）和重试退避边界
-// 支持确定性故障注入
+// Config 携带测试接缝与致命回调，生产代码用 New 即可
+type Config struct {
+	OnFatal           OnFatal
+	WakeFD            func(int)
+	CloseFD           func(int) error
+	Accept            func(int, int) (int, unix.Sockaddr, error)
+	RetryBase         time.Duration
+	RetryMax          time.Duration
+	BeforeAccept      func()
+	BeforeAcceptError func(error)
+}
+
+// NewWithConfig 创建 Acceptor 并应用 Config 中的测试接缝与回调
 func NewWithConfig(listenFD int, onAccept OnAccept, opt option.ListenerOption, cfg Config) *Acceptor {
-	accept := cfg.Accept
-	if accept == nil {
-		accept = unix.Accept4
-	}
-	retryBase := cfg.RetryBase
-	if retryBase <= 0 {
-		retryBase = 5 * time.Millisecond
-	}
-	retryMax := cfg.RetryMax
-	if retryMax < retryBase {
-		retryMax = 100 * time.Millisecond
-	}
-	return &Acceptor{
+	a := &Acceptor{
 		listenFD:  listenFD,
 		onAccept:  onAccept,
 		onFatal:   cfg.OnFatal,
@@ -120,14 +97,36 @@ func NewWithConfig(listenFD int, onAccept OnAccept, opt option.ListenerOption, c
 		fatalDone: make(chan struct{}),
 		wakeFD:    wakeEventfd,
 		closeFD:   unix.Close,
-		accept:    accept,
-		retryBase: retryBase,
-		retryMax:  retryMax,
+		accept:    unix.Accept4,
+		retryBase: 5 * time.Millisecond,
+		retryMax:  100 * time.Millisecond,
 	}
+	if cfg.WakeFD != nil {
+		a.wakeFD = cfg.WakeFD
+	}
+	if cfg.CloseFD != nil {
+		a.closeFD = cfg.CloseFD
+	}
+	if cfg.Accept != nil {
+		a.accept = cfg.Accept
+	}
+	if cfg.RetryBase > 0 {
+		a.retryBase = cfg.RetryBase
+	}
+	if cfg.RetryMax > 0 {
+		a.retryMax = cfg.RetryMax
+	}
+	a.beforeAccept = cfg.BeforeAccept
+	a.beforeAcceptError = cfg.BeforeAcceptError
+	return a
 }
 
-// Start 创建唤醒 eventfd 并启动 accept 循环。Start 只能尝试一次，
-// 包括创建失败之后；原始 eventfd 错误会原样返回以便拥有者清理
+// SetFatal 配置致命错误回调，在 accept 循环遇到不可恢复错误时调用
+func (a *Acceptor) SetFatal(fn OnFatal) {
+	a.onFatal = fn
+}
+
+// Start 创建唤醒 eventfd 并启动 accept 循环
 func (a *Acceptor) Start() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -156,9 +155,7 @@ func (a *Acceptor) Start() error {
 	return nil
 }
 
-// Stop 建立停止请求，然后等待 accept 循环的完成边界。accept 循环
-// goroutine 自身会在派发任何致命回调之前发布该边界，因此回调代码
-// 可以调用 Stop
+// Stop 停止 accept 循环并等待完成
 func (a *Acceptor) Stop() {
 	a.mu.Lock()
 	switch a.state {
@@ -180,8 +177,7 @@ func (a *Acceptor) Stop() {
 	<-stopDone
 }
 
-// Wait 等待循环终止和任何终止回调。正常 Stop 没有回调，
-// 在循环完成边界后立即返回
+// Wait 等待循环终止和终止回调完成
 func (a *Acceptor) Wait() {
 	<-a.stopDone
 }
@@ -238,7 +234,7 @@ func (a *Acceptor) loop(efd int) {
 			_ = unix.Close(fd)
 			continue
 		}
-		// 所有权转移给 onAccept。它必须消费 fd，即使出错也不例外
+		// 所有权转移给 onAccept，回调必须消费/关闭 fd
 		_ = a.onAccept(fd, sa)
 	}
 }
@@ -330,7 +326,6 @@ func (a *Acceptor) awaitReadable(efd int) bool {
 }
 
 func applyAcceptedOptions(fd int, opt option.ListenerOption) error {
-	// TCP_NODELAY 和 SO_KEEPALIVE 仅适用于 TCP；UDS 则跳过
 	if opt.Network == "unix" || opt.Network == "unixpacket" {
 		return nil
 	}

@@ -229,7 +229,7 @@ func TestAcceptorPermanentFailureReportsFatalWithoutStopDeadlock(t *testing.T) {
 	fatal := make(chan error, 1)
 	acc := NewWithConfig(-1, func(int, unix.Sockaddr) error { return nil }, option.ListenerOption{}, Config{
 		OnFatal: func(err error) { fatal <- err },
-		Accept: func(int, int) (int, unix.Sockaddr, error) { return -1, nil, injected },
+		Accept:  func(int, int) (int, unix.Sockaddr, error) { return -1, nil, injected },
 	})
 	if err := acc.Start(); err != nil {
 		t.Fatalf("Start: %v", err)

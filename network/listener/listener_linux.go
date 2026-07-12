@@ -11,7 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	neterr "gopoll/network/internal/errors"
+	neterr "gopoll/network/errors"
 	"gopoll/network/option"
 )
 

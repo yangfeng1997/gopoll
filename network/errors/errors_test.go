@@ -1,6 +1,6 @@
 //go:build linux && amd64
 
-package errors
+package neterr
 
 import (
 	"testing"

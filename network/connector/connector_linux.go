@@ -12,7 +12,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	neterr "gopoll/network/internal/errors"
+	neterr "gopoll/network/errors"
 )
 
 // Outcome 分类非阻塞连接尝试的结果

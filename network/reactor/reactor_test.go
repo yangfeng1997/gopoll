@@ -3,6 +3,7 @@
 package reactor
 
 import (
+	"gopoll/network/connection"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -13,13 +14,12 @@ import (
 
 	"gopoll/network/acceptor"
 	"gopoll/network/eventloop"
-	"gopoll/network/handler"
-	neterr "gopoll/network/internal/errors"
+	neterr "gopoll/network/errors"
 	"gopoll/network/option"
 	"gopoll/network/packet"
 )
 
-func testReactor(h handler.Handler) *Reactor {
+func testReactor(h connection.Handler) *Reactor {
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = 1
 	opt.Listener.Network = "tcp"
@@ -42,7 +42,7 @@ func waitForAddress(t *testing.T, r *Reactor) net.Addr {
 
 func TestShutdownWhileListenCreationBlockedRemainsShutdown(t *testing.T) {
 	gate := make(chan struct{})
-	r := testReactor(handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
+	r := testReactor(connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	r.setListenGate(gate)
 
 	listenResult := make(chan error, 1)
@@ -68,7 +68,7 @@ func TestShutdownWhileListenCreationBlockedRemainsShutdown(t *testing.T) {
 
 func TestListenShutdownStartingClosesQueuedConnection(t *testing.T) {
 	gate := make(chan struct{})
-	r := testReactor(handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
+	r := testReactor(connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	r.setStartGate(gate)
 
 	listenResult := make(chan error, 1)
@@ -108,7 +108,7 @@ func TestListenShutdownStartingClosesQueuedConnection(t *testing.T) {
 func TestShutdownFromHandlerDoesNotSelfWait(t *testing.T) {
 	shutdownReturned := make(chan error, 1)
 	var r *Reactor
-	r = testReactor(handler.HandlerFunc(func(handler.Connection, packet.PacketView) {
+	r = testReactor(connection.HandlerFunc(func(connection.Connection, packet.PacketView) {
 		shutdownReturned <- r.Shutdown()
 	}))
 	addr, err := r.Listen()
@@ -151,7 +151,7 @@ func TestShutdownFromHandlerDoesNotSelfWait(t *testing.T) {
 }
 
 func TestFatalLoopErrorTriggersAsyncReactorShutdown(t *testing.T) {
-	r := testReactor(handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
+	r := testReactor(connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	fatalTask := make(chan struct{})
 	r.setGroup(func(opt option.NetworkOption) *eventloop.EventLoopGroup {
 		g := eventloop.NewGroup(opt)
@@ -178,7 +178,7 @@ func TestFatalLoopErrorTriggersAsyncReactorShutdown(t *testing.T) {
 }
 
 func TestAcceptorPermanentFailureTriggersShutdownAndWaitError(t *testing.T) {
-	r := testReactor(handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
+	r := testReactor(connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	r.setAcceptor(func(fd int, onAccept acceptor.OnAccept, opt option.ListenerOption, onFatal acceptor.OnFatal) *acceptor.Acceptor {
 		return acceptor.NewWithConfig(fd, onAccept, opt, acceptor.Config{
 			OnFatal: onFatal,
@@ -207,7 +207,7 @@ func TestAcceptorPermanentFailureTriggersShutdownAndWaitError(t *testing.T) {
 func TestListenFailureCanRetry(t *testing.T) {
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.Listener.Network = "invalid"
-	r := New(opt, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
+	r := New(opt, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	if _, err := r.Listen(); !errors.Is(err, neterr.ErrInvalidOption) {
 		t.Fatalf("first Listen error = %v, want ErrInvalidOption", err)
 	}

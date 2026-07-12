@@ -6,10 +6,10 @@
 package api
 
 import (
+	"gopoll/network/connection"
 	"net"
 	"time"
 
-	"gopoll/network/handler"
 	"gopoll/network/module"
 	"gopoll/network/option"
 )
@@ -21,7 +21,7 @@ type Module struct {
 
 // NewModule 根据给定的 option 和 handler 构造 NetworkModule
 // 在开始处理流量之前必须通过 Listen 启动模块
-func NewModule(opt option.NetworkOption, h handler.Handler) (*Module, error) {
+func NewModule(opt option.NetworkOption, h connection.Handler) (*Module, error) {
 	m := module.New(opt, h)
 	if err := m.Init(); err != nil {
 		return nil, err
@@ -35,7 +35,7 @@ func (m *Module) Listen() (net.Addr, error) {
 }
 
 // Dial 发起出站连接，onConnect 从所属 loop 接收已建立的连接或错误
-func (m *Module) Dial(network, address string, h handler.Handler, timeout time.Duration, onConnect func(handler.Connection, error)) error {
+func (m *Module) Dial(network, address string, h connection.Handler, timeout time.Duration, onConnect func(connection.Connection, error)) error {
 	return m.m.Dial(network, address, h, timeout, onConnect)
 }
 

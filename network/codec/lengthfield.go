@@ -5,7 +5,7 @@ package codec
 import (
 	"encoding/binary"
 
-	neterr "gopoll/network/internal/errors"
+	neterr "gopoll/network/errors"
 	"gopoll/network/packet"
 )
 

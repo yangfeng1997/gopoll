@@ -8,8 +8,7 @@ import (
 	"sync/atomic"
 
 	"gopoll/network/connection"
-	"gopoll/network/internal/conn"
-	neterr "gopoll/network/internal/errors"
+	neterr "gopoll/network/errors"
 	"gopoll/network/option"
 )
 
@@ -23,7 +22,7 @@ type connCommand struct {
 	loop *EventLoop
 	id   connection.ID
 	gen  connection.Generation
-	task func(*conn.Conn)
+	task func(*connection.Conn)
 }
 
 // Run 执行身份校验查找并调用命令。然后将自身归还池中，以便底层内存复用
@@ -109,10 +108,10 @@ func (g *EventLoopGroup) Submit(loopID int, fn func()) error {
 	return g.loops[loopID].Submit(fn)
 }
 
-// SubmitConn 实现 conn.ConnRouter，将连接命令路由到其所属 loop，
+// SubmitConn 实现 connection.ConnRouter，将连接命令路由到其所属 loop，
 // 如果 generation 已过期则静默丢弃。底层的 loop.SubmitCmd 路径使用
 // 池化的 connCommand 对象避免每次调用的闭包分配
-func (g *EventLoopGroup) SubmitConn(loopID uint64, id connection.ID, generation connection.Generation, task func(*conn.Conn)) error {
+func (g *EventLoopGroup) SubmitConn(loopID uint64, id connection.ID, generation connection.Generation, task func(*connection.Conn)) error {
 	idx := int(loopID)
 	if idx < 0 || idx >= len(g.loops) {
 		return neterr.ErrInvalidOption
@@ -164,7 +163,7 @@ func (g *EventLoopGroup) Start() error {
 		close(startDone)
 		g.startDone = nil
 		g.mu.Unlock()
-		conn.SetRouter(g.SubmitConn)
+		connection.SetRouter(g.SubmitConn)
 		return nil
 	}
 	g.mu.Unlock()

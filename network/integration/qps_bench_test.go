@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"gopoll/network/connection"
 	"fmt"
 	"net"
 	"os"
@@ -11,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"gopoll/network/handler"
 	"gopoll/network/option"
 	"gopoll/network/packet"
 	"gopoll/network/reactor"
@@ -22,7 +22,7 @@ func benchQPS(t testing.TB, network, addr string, loops, conns int, dur time.Dur
 	opt.EventLoop.NumEventLoop = loops
 	opt.Listener.Network = network
 	opt.Listener.Address = addr
-	r := reactor.New(opt, handler.HandlerFunc(func(c handler.Connection, p packet.PacketView) {
+	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WriteDirect(p.CmdID, p.Payload)
 	}))
 	listenAddr, err := r.Listen()

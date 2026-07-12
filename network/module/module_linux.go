@@ -5,13 +5,13 @@
 package module
 
 import (
+	"gopoll/network/connection"
 	"fmt"
 	"net"
 	"sync"
 	"time"
 
-	"gopoll/network/handler"
-	neterr "gopoll/network/internal/errors"
+	neterr "gopoll/network/errors"
 	"gopoll/network/option"
 	"gopoll/network/reactor"
 )
@@ -32,7 +32,7 @@ const (
 // Shutdown/Wait 也可以在 handler 内部作为可重入的关闭触发器并发调用
 type NetworkModule struct {
 	opt     option.NetworkOption
-	handler handler.Handler
+	handler connection.Handler
 
 	mu    sync.Mutex
 	state Conn
@@ -42,7 +42,7 @@ type NetworkModule struct {
 
 // New 构造一个 NetworkModule，option 会被规范化，handler 驱动所有连接事件
 // 在模块开始服务之前必须调用 Listen/Init
-func New(opt option.NetworkOption, h handler.Handler) *NetworkModule {
+func New(opt option.NetworkOption, h connection.Handler) *NetworkModule {
 	return &NetworkModule{opt: opt, handler: h}
 }
 
@@ -126,7 +126,7 @@ func (m *NetworkModule) Wait() error {
 }
 
 // Dial 发起出站连接，参见 Reactor.Dial
-func (m *NetworkModule) Dial(network, address string, h handler.Handler, timeout time.Duration, onConnect func(handler.Connection, error)) error {
+func (m *NetworkModule) Dial(network, address string, h connection.Handler, timeout time.Duration, onConnect func(connection.Connection, error)) error {
 	m.mu.Lock()
 	r := m.r
 	m.mu.Unlock()

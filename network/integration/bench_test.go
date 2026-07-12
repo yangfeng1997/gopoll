@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"gopoll/network/connection"
 	"encoding/binary"
 	"io"
 	"net"
@@ -10,7 +11,6 @@ import (
 	"time"
 
 	"gopoll/network/codec"
-	"gopoll/network/handler"
 	"gopoll/network/option"
 	"gopoll/network/packet"
 	"gopoll/network/reactor"
@@ -25,7 +25,7 @@ func benchEchoReactor(b *testing.B) (*reactor.Reactor, net.Addr) {
 	opt.EventLoop.NumEventLoop = 1
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:0"
-	r := reactor.New(opt, handler.HandlerFunc(func(c handler.Connection, p packet.PacketView) {
+	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WriteDirect(p.CmdID, p.Payload)
 	}))
 	addr, err := r.Listen()
@@ -99,7 +99,7 @@ func BenchmarkUDSEchoPingPong(b *testing.B) {
 	opt.EventLoop.NumEventLoop = 1
 	opt.Listener.Network = "unix"
 	opt.Listener.Address = path
-	r := reactor.New(opt, handler.HandlerFunc(func(c handler.Connection, p packet.PacketView) {
+	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WriteDirect(p.CmdID, p.Payload)
 	}))
 	addr, err := r.Listen()
@@ -179,23 +179,23 @@ type clientEchoHandler struct {
 	got chan []byte
 }
 
-func (h *clientEchoHandler) OnOpen(handler.Connection)                       {}
-func (h *clientEchoHandler) OnPacket(_ handler.Connection, p packet.PacketView) {
+func (h *clientEchoHandler) OnOpen(connection.Connection)                       {}
+func (h *clientEchoHandler) OnPacket(_ connection.Connection, p packet.PacketView) {
 	cp := make([]byte, len(p.Payload))
 	copy(cp, p.Payload)
 	h.got <- cp
 }
-func (h *clientEchoHandler) OnClose(handler.Connection, error) {}
-func (h *clientEchoHandler) OnError(handler.Connection, error)  {}
+func (h *clientEchoHandler) OnClose(connection.Connection, error) {}
+func (h *clientEchoHandler) OnError(connection.Connection, error)  {}
 
 // dialEchoClient opens one gopoll-side dialed connection to the echo server and
 // returns its facade plus the payload-echo channel. bufSize sizes the echo
 // channel for the intended in-flight depth.
-func dialEchoClient(b *testing.B, r *reactor.Reactor, addr string, bufSize int) (handler.Connection, chan []byte) {
+func dialEchoClient(b *testing.B, r *reactor.Reactor, addr string, bufSize int) (connection.Connection, chan []byte) {
 	b.Helper()
 	got := make(chan []byte, bufSize)
-	connected := make(chan handler.Connection, 1)
-	if err := r.Dial("tcp", addr, &clientEchoHandler{got: got}, 2*time.Second, func(c handler.Connection, err error) {
+	connected := make(chan connection.Connection, 1)
+	if err := r.Dial("tcp", addr, &clientEchoHandler{got: got}, 2*time.Second, func(c connection.Connection, err error) {
 		if err != nil {
 			b.Fatalf("Dial: %v", err)
 		}

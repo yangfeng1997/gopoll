@@ -10,7 +10,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	neterr "gopoll/network/internal/errors"
+	neterr "gopoll/network/errors"
 )
 
 func TestCreateAndConnectTCPImmediateOrInProgress(t *testing.T) {

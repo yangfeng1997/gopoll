@@ -1,18 +1,16 @@
 //go:build linux && amd64
 
-package conn
+package connection
 
 import (
+	neterr "gopoll/network/errors"
 	"sync"
 	"sync/atomic"
-
-	"gopoll/network/connection"
-	neterr "gopoll/network/internal/errors"
 )
 
 // ConnRouter 将连接命令提交到其所属的 EventLoop。loop 在调用 task 之前
 // 验证 id 和 generation
-type ConnRouter func(loopID uint64, id connection.ID, generation connection.Generation, task func(*Conn)) error
+type ConnRouter func(loopID uint64, id ID, generation Generation, task func(*Conn)) error
 
 var globalRouter atomic.Pointer[ConnRouter]
 
@@ -26,7 +24,7 @@ func SetRouter(router ConnRouter) {
 	globalRouter.Store(&r)
 }
 
-func submitConn(loopID uint64, id connection.ID, generation connection.Generation, task func(*Conn)) error {
+func submitConn(loopID uint64, id ID, generation Generation, task func(*Conn)) error {
 	router := globalRouter.Load()
 	if router == nil {
 		return neterr.ErrClosed
@@ -48,16 +46,16 @@ func ClearActiveConn() { activeConn.Store(nil) }
 
 type connKey struct {
 	loopID uint64
-	id     connection.ID
+	id     ID
 }
 
 var counters sync.Map
 
-func storePending(loopID uint64, id connection.ID, pending *atomic.Int64) {
+func storePending(loopID uint64, id ID, pending *atomic.Int64) {
 	counters.Store(connKey{loopID: loopID, id: id}, pending)
 }
 
-func loadPending(loopID uint64, id connection.ID) *atomic.Int64 {
+func loadPending(loopID uint64, id ID) *atomic.Int64 {
 	value, ok := counters.Load(connKey{loopID: loopID, id: id})
 	if !ok {
 		return nil
@@ -65,7 +63,7 @@ func loadPending(loopID uint64, id connection.ID) *atomic.Int64 {
 	return value.(*atomic.Int64)
 }
 
-func deletePending(loopID uint64, id connection.ID, pending *atomic.Int64) {
+func deletePending(loopID uint64, id ID, pending *atomic.Int64) {
 	key := connKey{loopID: loopID, id: id}
 	if value, ok := counters.Load(key); ok && value == pending {
 		counters.Delete(key)

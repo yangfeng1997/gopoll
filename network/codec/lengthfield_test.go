@@ -6,7 +6,7 @@ import (
 	"encoding/binary"
 	"testing"
 
-	neterr "gopoll/network/internal/errors"
+	neterr "gopoll/network/errors"
 )
 
 func TestLengthFieldCodecDecode(t *testing.T) {

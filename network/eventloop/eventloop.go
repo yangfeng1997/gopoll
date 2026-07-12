@@ -3,22 +3,19 @@
 package eventloop
 
 import (
+	"gopoll/network/timer"
 	"errors"
 	"fmt"
+	"gopoll/network/connection"
+	neterr "gopoll/network/errors"
+	"gopoll/network/option"
+	"gopoll/network/poller"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
-
-	"gopoll/network/connection"
-	"gopoll/network/handler"
-	"gopoll/network/internal/conn"
-	neterr "gopoll/network/internal/errors"
-	"gopoll/network/option"
-	"gopoll/network/poller"
-	"gopoll/network/timer"
 )
 
 var (
@@ -36,7 +33,7 @@ type EventLoop struct {
 	id    int
 	opt   option.NetworkOption
 	tasks *TaskQueue
-	wheel *timer.TimingWheel
+	wheel *timer.Timer
 
 	mu      sync.Mutex
 	poller  *poller.Poller
@@ -49,19 +46,19 @@ type EventLoop struct {
 	stopRequested atomic.Bool
 	exiting       atomic.Bool
 	nextID        uint64
-	connections   map[int]handler.Connection
-	owners        map[int]*conn.Conn
-	conns         map[connection.ID]*conn.Conn
-	connects   map[int]*connectContext
+	connections   map[int]connection.Connection
+	owners        map[int]*connection.Conn
+	conns         map[connection.ID]*connection.Conn
+	connects      map[int]*connectContext
 	attachments   map[int]*poller.Attachment
-	handlers      map[int]handler.Handler
-	fds     map[int]*fdGuard
+	handlers      map[int]connection.Handler
+	fds           map[int]*fdGuard
 	readBuf       []byte
 	// load 是此 loop 所有连接的待发送字节总和，在连接入队/排空写入时
 	// 原子更新。它为负载感知的 EventLoopGroup.Pick 提供数据
-	load   atomic.Int64
-	onFatal       func(error)
-	waitPoller    func(*poller.Poller, int, int) ([]poller.Event, error)
+	load       atomic.Int64
+	onFatal    func(error)
+	waitPoller func(*poller.Poller, int, int) ([]poller.Event, error)
 
 	registrationRunningForTest func(*registration)
 }
@@ -69,13 +66,13 @@ type EventLoop struct {
 func New(id int, opt option.NetworkOption) *EventLoop {
 	opt = opt.Normalize()
 	return &EventLoop{
-		id: id, opt: opt, tasks: NewTaskQueue(), wheel: timer.NewTimingWheel(opt.Timer.WheelSize),
-		done: make(chan struct{}), connections: make(map[int]handler.Connection),
-		owners: make(map[int]*conn.Conn), conns: make(map[connection.ID]*conn.Conn),
-		connects: make(map[int]*connectContext),
-		attachments: make(map[int]*poller.Attachment), handlers: make(map[int]handler.Handler),
-		fds: make(map[int]*fdGuard),
-		readBuf:   make([]byte, opt.Buffer.ReadBufferSize),
+		id: id, opt: opt, tasks: NewTaskQueue(), wheel: timer.NewTimer(opt.Timer.WheelSize),
+		done: make(chan struct{}), connections: make(map[int]connection.Connection),
+		owners: make(map[int]*connection.Conn), conns: make(map[connection.ID]*connection.Conn),
+		connects:    make(map[int]*connectContext),
+		attachments: make(map[int]*poller.Attachment), handlers: make(map[int]connection.Handler),
+		fds:     make(map[int]*fdGuard),
+		readBuf: make([]byte, opt.Buffer.ReadBufferSize),
 		waitPoller: func(p *poller.Poller, max, timeoutMS int) ([]poller.Event, error) {
 			return p.WaitTimeout(max, timeoutMS)
 		},
@@ -287,7 +284,7 @@ func (r *registration) cancel() bool {
 
 // RegisterAccepted 同步地将 fd 所有权转移给此 loop。任何错误都会关闭 fd，
 // 因此调用方在调用此方法后不得再关闭它
-func (l *EventLoop) RegisterAccepted(fd int, h handler.Handler) error {
+func (l *EventLoop) RegisterAccepted(fd int, h connection.Handler) error {
 	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
 		r.run(func(handle *fdGuard) error {
@@ -323,11 +320,11 @@ func (l *EventLoop) RegisterAccepted(fd int, h handler.Handler) error {
 	}
 }
 
-func (l *EventLoop) registerAccepted(handle *fdGuard, h handler.Handler) error {
+func (l *EventLoop) registerAccepted(handle *fdGuard, h connection.Handler) error {
 	return l.registerEstablished(handle, connection.RoleAccepted, h)
 }
 
-func (l *EventLoop) registerEstablished(handle *fdGuard, role connection.Role, h handler.Handler) error {
+func (l *EventLoop) registerEstablished(handle *fdGuard, role connection.Role, h connection.Handler) error {
 	fd := handle.fd
 	if l.stopRequested.Load() {
 		_ = handle.Close()
@@ -340,17 +337,17 @@ func (l *EventLoop) registerEstablished(handle *fdGuard, role connection.Role, h
 	l.nextID++
 	id := connection.ID(l.nextID)
 	gen := connection.Generation(l.nextID)
-	ops := conn.Callbacks{
+	ops := connection.Callbacks{
 		Submit:         l.Submit,
 		EnableWrite:    l.enableWrite,
 		DisableWrite:   l.disableWrite,
 		ResumeRead:     l.enableRead,
-		PauseRead:    l.disableRead,
+		PauseRead:      l.disableRead,
 		OnPendingDelta: l.onPendingDelta,
 		ScheduleTimer:  l.scheduleTimer,
 		Close:          l.closeConnection,
 	}
-	owner := conn.New(fd, uint64(l.id), id, gen, role, ops,
+	owner := connection.New(fd, uint64(l.id), id, gen, role, ops,
 		l.opt.Codec.Factory(l.opt.Buffer), l.opt)
 	att := &poller.Attachment{FD: fd, UserData: owner}
 	if err := l.poller.AddRead(att, l.opt.Poller.EdgeTriggered); err != nil {
@@ -358,21 +355,21 @@ func (l *EventLoop) registerEstablished(handle *fdGuard, role connection.Role, h
 		return err
 	}
 	owner.Publish()
-	l.connections[fd] = owner.Handle()
+	l.connections[fd] = owner
 	l.owners[fd] = owner
 	l.conns[id] = owner
 	l.attachments[fd] = att
 	l.handlers[fd] = h
 	l.fds[fd] = handle
 	owner.StartTimers(l.wheel.NowTick, l.wheel.After)
-	h.OnOpen(owner.Handle())
+	h.OnOpen(owner)
 	return nil
 }
 
 // lookupLocal 通过身份标识解析连接，验证 generation 仍然匹配活跃的 owner。
 // 仅在从此 loop 自己的 goroutine 调用时（即从通过 Submit 提交的任务中
 // 调用）才是安全的
-func (l *EventLoop) lookupLocal(id connection.ID, generation connection.Generation) *conn.Conn {
+func (l *EventLoop) lookupLocal(id connection.ID, generation connection.Generation) *connection.Conn {
 	owner, ok := l.conns[id]
 	if !ok || owner.Generation() != generation {
 		return nil
@@ -385,14 +382,14 @@ func (l *EventLoop) handleIO(ev poller.Event) {
 		return
 	}
 	switch ud := ev.Attachment.UserData.(type) {
-	case *conn.Conn:
+	case *connection.Conn:
 		l.handleConnIO(ev, ud)
 	case *connectContext:
 		l.handleConnectComplete(ud)
 	}
 }
 
-func (l *EventLoop) handleConnIO(ev poller.Event, owner *conn.Conn) {
+func (l *EventLoop) handleConnIO(ev poller.Event, owner *connection.Conn) {
 	if owner == nil || owner.IsClosed() {
 		return
 	}
@@ -402,9 +399,9 @@ func (l *EventLoop) handleConnIO(ev poller.Event, owner *conn.Conn) {
 		return
 	}
 	if ev.Readable {
-		conn.SetActiveConn(owner)
+		connection.SetActiveConn(owner)
 		more, err := owner.ReadAndDispatch(h, l.readBuf, l.opt.Connection.ReadBudget, l.opt.Connection.MaxPacketsPerRead, l.opt.Poller.EdgeTriggered)
-		conn.ClearActiveConn()
+		connection.ClearActiveConn()
 		if err != nil {
 			_ = l.closeConnection(owner, err)
 			return
@@ -433,9 +430,9 @@ func (l *EventLoop) handleConnIO(ev poller.Event, owner *conn.Conn) {
 type connectContext struct {
 	fd       int
 	handle   *fdGuard
-	h        handler.Handler
+	h        connection.Handler
 	timer    *timer.Entry
-	onResult func(handler.Connection, error)
+	onResult func(connection.Connection, error)
 	settled  bool
 }
 
@@ -443,7 +440,7 @@ type connectContext struct {
 // 被设置即返回 nil，如果 loop 正在关闭则返回错误。实际的连接结果通过
 // onResult(handle, nil)（成功）或 onResult(nil, err)（失败/超时）
 // 异步传递。timeoutTicks 以 TimingWheel tick 为单位（0 表示单个 tick）
-func (l *EventLoop) RegisterConnecting(fd int, h handler.Handler, timeoutTicks uint64, onResult func(handler.Connection, error)) error {
+func (l *EventLoop) RegisterConnecting(fd int, h connection.Handler, timeoutTicks uint64, onResult func(connection.Connection, error)) error {
 	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
 		r.run(func(handle *fdGuard) error {
@@ -477,7 +474,7 @@ func (l *EventLoop) RegisterConnecting(fd int, h handler.Handler, timeoutTicks u
 	}
 }
 
-func (l *EventLoop) registerConnecting(handle *fdGuard, h handler.Handler, timeoutTicks uint64, onResult func(handler.Connection, error)) error {
+func (l *EventLoop) registerConnecting(handle *fdGuard, h connection.Handler, timeoutTicks uint64, onResult func(connection.Connection, error)) error {
 	fd := handle.fd
 	if l.stopRequested.Load() {
 		_ = handle.Close()
@@ -510,7 +507,7 @@ func (l *EventLoop) registerConnecting(handle *fdGuard, h handler.Handler, timeo
 // 注册为 RoleDialed 角色的已建立连接，然后通过 onResult 传递其外观。
 // 它是同步的：一旦连接注册完成（且 onResult 已在所属 loop 上被调用）
 // 即返回 nil
-func (l *EventLoop) RegisterDialed(fd int, h handler.Handler, onResult func(handler.Connection, error)) error {
+func (l *EventLoop) RegisterDialed(fd int, h connection.Handler, onResult func(connection.Connection, error)) error {
 	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
 		r.run(func(handle *fdGuard) error {
@@ -531,7 +528,7 @@ func (l *EventLoop) RegisterDialed(fd int, h handler.Handler, onResult func(hand
 				onResult(nil, neterr.ErrClosed)
 				return neterr.ErrClosed
 			}
-			onResult(owner.Handle(), nil)
+			onResult(owner, nil)
 			return nil
 		})
 	}); err != nil {
@@ -592,7 +589,7 @@ func (l *EventLoop) handleConnectComplete(ctx *connectContext) {
 		ctx.onResult(nil, neterr.ErrClosed)
 		return
 	}
-	ctx.onResult(owner.Handle(), nil)
+	ctx.onResult(owner, nil)
 }
 
 // handleConnectTimeout 在连接超时截止时间触发但连接未完成时运行
@@ -617,7 +614,7 @@ func (l *EventLoop) failConnect(ctx *connectContext, cause error) {
 	ctx.onResult(nil, cause)
 }
 
-func (l *EventLoop) enableWrite(owner *conn.Conn) error {
+func (l *EventLoop) enableWrite(owner *connection.Conn) error {
 	if owner == nil {
 		return neterr.ErrClosed
 	}
@@ -629,7 +626,7 @@ func (l *EventLoop) enableWrite(owner *conn.Conn) error {
 	return l.poller.ModReadWrite(att, l.opt.Poller.EdgeTriggered)
 }
 
-func (l *EventLoop) disableWrite(owner *conn.Conn) error {
+func (l *EventLoop) disableWrite(owner *connection.Conn) error {
 	if owner == nil {
 		return neterr.ErrClosed
 	}
@@ -647,7 +644,7 @@ func (l *EventLoop) disableWrite(owner *conn.Conn) error {
 }
 
 // enableRead 在发送反压降至低水位以下后恢复 EPOLLIN。仅在所属 loop 上调用
-func (l *EventLoop) enableRead(owner *conn.Conn) error {
+func (l *EventLoop) enableRead(owner *connection.Conn) error {
 	if owner == nil {
 		return neterr.ErrClosed
 	}
@@ -665,7 +662,7 @@ func (l *EventLoop) enableRead(owner *conn.Conn) error {
 
 // disableRead 在发送反压下暂停 EPOLLIN，如果有待发送数据则保持 EPOLLOUT，
 // 以继续排空
-func (l *EventLoop) disableRead(owner *conn.Conn) error {
+func (l *EventLoop) disableRead(owner *connection.Conn) error {
 	if owner == nil {
 		return neterr.ErrClosed
 	}
@@ -690,7 +687,7 @@ func (l *EventLoop) onPendingDelta(delta int64) {
 }
 
 // scheduleTimer 在此 loop 的 TimingWheel 上设置一次性定时器
-func (l *EventLoop) scheduleTimer(_ *conn.Conn, ticks uint64, cb timer.Callback) *timer.Entry {
+func (l *EventLoop) scheduleTimer(_ *connection.Conn, ticks uint64, cb timer.Callback) *timer.Entry {
 	return l.wheel.After(ticks, cb)
 }
 
@@ -700,15 +697,15 @@ func (l *EventLoop) PendingBytes() int64 {
 	return l.load.Load()
 }
 
-func (l *EventLoop) continueRead(owner *conn.Conn) error {
+func (l *EventLoop) continueRead(owner *connection.Conn) error {
 	return l.Submit(func() {
 		if owner == nil || owner.IsClosed() || l.owners[owner.FD()] != owner {
 			return
 		}
-		conn.SetActiveConn(owner)
+		connection.SetActiveConn(owner)
 		h := l.handlers[owner.FD()]
 		more, err := owner.ReadAndDispatch(h, l.readBuf, l.opt.Connection.ReadBudget, l.opt.Connection.MaxPacketsPerRead, l.opt.Poller.EdgeTriggered)
-		conn.ClearActiveConn()
+		connection.ClearActiveConn()
 		if err != nil {
 			_ = l.closeConnection(owner, err)
 			return
@@ -719,7 +716,7 @@ func (l *EventLoop) continueRead(owner *conn.Conn) error {
 	})
 }
 
-func (l *EventLoop) continueWrite(owner *conn.Conn) error {
+func (l *EventLoop) continueWrite(owner *connection.Conn) error {
 	return l.Submit(func() {
 		if owner == nil || owner.IsClosed() || l.owners[owner.FD()] != owner {
 			return
@@ -735,7 +732,7 @@ func (l *EventLoop) continueWrite(owner *conn.Conn) error {
 	})
 }
 
-func (l *EventLoop) closeConnection(owner *conn.Conn, cause error) error {
+func (l *EventLoop) closeConnection(owner *connection.Conn, cause error) error {
 	if owner == nil {
 		return nil
 	}
@@ -766,7 +763,7 @@ func (l *EventLoop) closeConnection(owner *conn.Conn, cause error) error {
 		closeErr = handle.Close()
 	}
 	if h != nil {
-		h.OnClose(owner.Handle(), cause)
+		h.OnClose(owner, cause)
 	}
 	if err != nil {
 		return err

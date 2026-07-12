@@ -3,6 +3,7 @@
 package reactor
 
 import (
+	"gopoll/network/connection"
 	"errors"
 	"fmt"
 	"net"
@@ -15,9 +16,8 @@ import (
 	"gopoll/network/acceptor"
 	"gopoll/network/connector"
 	"gopoll/network/eventloop"
-	"gopoll/network/handler"
 	"gopoll/network/internal/logging"
-	neterr "gopoll/network/internal/errors"
+	neterr "gopoll/network/errors"
 	"gopoll/network/listener"
 	"gopoll/network/option"
 	"gopoll/network/packet"
@@ -34,7 +34,7 @@ const (
 
 type Reactor struct {
 	opt     option.NetworkOption
-	handler handler.Handler
+	handler connection.Handler
 	logger  logging.Logger
 	metrics logging.Metrics
 
@@ -62,29 +62,29 @@ type Reactor struct {
 // countingHandler 包装用户 handler，为 MaxConnections 准入控制维护 reactor 的活动连接计数器
 // 所有方法转发给底层 handler，仅 OnOpen/OnClose 调整计数器
 type countingHandler struct {
-	inner handler.Handler
+	inner connection.Handler
 	count *atomic.Int64
 }
 
-func (c *countingHandler) OnOpen(conn handler.Connection) {
+func (c *countingHandler) OnOpen(conn connection.Connection) {
 	c.count.Add(1)
 	c.inner.OnOpen(conn)
 }
 
-func (c *countingHandler) OnPacket(conn handler.Connection, p packet.PacketView) {
+func (c *countingHandler) OnPacket(conn connection.Connection, p packet.PacketView) {
 	c.inner.OnPacket(conn, p)
 }
 
-func (c *countingHandler) OnClose(conn handler.Connection, err error) {
+func (c *countingHandler) OnClose(conn connection.Connection, err error) {
 	c.count.Add(-1)
 	c.inner.OnClose(conn, err)
 }
 
-func (c *countingHandler) OnError(conn handler.Connection, err error) {
+func (c *countingHandler) OnError(conn connection.Connection, err error) {
 	c.inner.OnError(conn, err)
 }
 
-func New(opt option.NetworkOption, h handler.Handler) *Reactor {
+func New(opt option.NetworkOption, h connection.Handler) *Reactor {
 	opt = opt.Normalize()
 	return &Reactor{
 		opt:     opt,
@@ -350,7 +350,7 @@ func (r *Reactor) ConnectionCounts() []int {
 // 当前版本不会重试失败的拨号
 //
 // onConnect 在所属的 EventLoop goroutine 中调用，失败时（包括超时或拒绝）会收到 nil 连接和非 nil 错误
-func (r *Reactor) Dial(network, address string, h handler.Handler, timeout time.Duration, onConnect func(handler.Connection, error)) error {
+func (r *Reactor) Dial(network, address string, h connection.Handler, timeout time.Duration, onConnect func(connection.Connection, error)) error {
 	r.mu.Lock()
 	if r.state != reactorListening {
 		r.mu.Unlock()
@@ -379,7 +379,7 @@ func (r *Reactor) Dial(network, address string, h handler.Handler, timeout time.
 	}
 	// 将 reactor 的计数包装器（用于准入计账）与拨号调用者的 handler（用于消息分发）组合
 	wrapped := &compositeHandler{outer: handlerToUse, inner: h}
-	deliver := func(c handler.Connection, err error) { onConnect(c, err) }
+	deliver := func(c connection.Connection, err error) { onConnect(c, err) }
 	switch res.Outcome {
 	case connector.OutcomeImmediate:
 		return loop.RegisterDialed(res.FD, wrapped, deliver)
@@ -395,14 +395,14 @@ func (r *Reactor) Dial(network, address string, h handler.Handler, timeout time.
 // compositeHandler 将生命周期事件路由经过 reactor 的计数包装器（outer），同时将消息/错误事件分发给拨号专用的 handler（inner）
 // 这样可以为拨号连接保持 MaxConnections 计数的准确性
 type compositeHandler struct {
-	outer handler.Handler // 计数包装器
-	inner handler.Handler // 拨号调用者的 handler
+	outer connection.Handler // 计数包装器
+	inner connection.Handler // 拨号调用者的 handler
 }
 
-func (c *compositeHandler) OnOpen(conn handler.Connection)                       { c.outer.OnOpen(conn) }
-func (c *compositeHandler) OnPacket(conn handler.Connection, p packet.PacketView) { c.inner.OnPacket(conn, p) }
-func (c *compositeHandler) OnClose(conn handler.Connection, err error)           { c.outer.OnClose(conn, err) }
-func (c *compositeHandler) OnError(conn handler.Connection, err error) { c.inner.OnError(conn, err) }
+func (c *compositeHandler) OnOpen(conn connection.Connection)                       { c.outer.OnOpen(conn) }
+func (c *compositeHandler) OnPacket(conn connection.Connection, p packet.PacketView) { c.inner.OnPacket(conn, p) }
+func (c *compositeHandler) OnClose(conn connection.Connection, err error)           { c.outer.OnClose(conn, err) }
+func (c *compositeHandler) OnError(conn connection.Connection, err error) { c.inner.OnError(conn, err) }
 
 // boundAddr 返回绑定的监听地址，Listen 完成前返回 nil
 // 仅为测试用的接缝（未导出）

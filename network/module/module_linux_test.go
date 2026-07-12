@@ -3,11 +3,11 @@
 package module
 
 import (
+	"gopoll/network/connection"
 	"net"
 	"testing"
 	"time"
 
-	"gopoll/network/handler"
 	"gopoll/network/option"
 	"gopoll/network/packet"
 )
@@ -17,7 +17,7 @@ func TestNetworkModuleLifecycle(t *testing.T) {
 	opt.EventLoop.NumEventLoop = 1
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:0"
-	m := New(opt, handler.HandlerFunc(func(c handler.Connection, p packet.PacketView) {
+	m := New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WritePacket(p.CmdID, p.Payload)
 	}))
 	if err := m.Init(); err != nil {

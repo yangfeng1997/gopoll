@@ -13,9 +13,7 @@ import (
 
 	"gopoll/network/codec"
 	"gopoll/network/connection"
-	"gopoll/network/handler"
-	"gopoll/network/internal/conn"
-	neterr "gopoll/network/internal/errors"
+	neterr "gopoll/network/errors"
 	"gopoll/network/option"
 	"gopoll/network/packet"
 	"gopoll/network/poller"
@@ -428,7 +426,7 @@ func TestCleanupRemovesClosedButRegisteredConnection(t *testing.T) {
 		t.Fatalf("Socketpair: %v", err)
 	}
 	defer unix.Close(fds[1])
-	if err := l.registerAccepted(&fdGuard{fd: fds[0]}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {})); err != nil {
+	if err := l.registerAccepted(&fdGuard{fd: fds[0]}, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {})); err != nil {
 		t.Fatalf("registerAccepted: %v", err)
 	}
 	owner := l.owners[fds[0]]
@@ -462,7 +460,7 @@ func TestRegisterAcceptedAddReadFailureLeavesNoState(t *testing.T) {
 	// An invalid fd makes the poller's AddRead fail, exercising the failure
 	// path before any global or local map entry is written.
 	invalidFD := -1
-	err := l.registerAccepted(&fdGuard{fd: invalidFD}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
+	err := l.registerAccepted(&fdGuard{fd: invalidFD}, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	if err == nil {
 		t.Fatal("registerAccepted with invalid fd unexpectedly succeeded")
 	}
@@ -482,7 +480,7 @@ func TestLookupLocalRejectsStaleGeneration(t *testing.T) {
 		t.Fatalf("Socketpair: %v", err)
 	}
 	defer unix.Close(fds[1])
-	if err := l.registerAccepted(&fdGuard{fd: fds[0]}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {})); err != nil {
+	if err := l.registerAccepted(&fdGuard{fd: fds[0]}, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {})); err != nil {
 		t.Fatalf("registerAccepted: %v", err)
 	}
 	owner := l.owners[fds[0]]
@@ -520,7 +518,7 @@ func TestEventLoopGroupSubmitConnRoutesAndDropsStale(t *testing.T) {
 	defer unix.Close(fds[1])
 	regDone := make(chan error, 1)
 	if err := loop1.Submit(func() {
-		regDone <- loop1.registerAccepted(&fdGuard{fd: fds[0]}, handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
+		regDone <- loop1.registerAccepted(&fdGuard{fd: fds[0]}, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	}); err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
@@ -544,7 +542,7 @@ func TestEventLoopGroupSubmitConnRoutesAndDropsStale(t *testing.T) {
 	identity := <-ownerCh
 
 	called := make(chan struct{}, 1)
-	if err := g.SubmitConn(1, identity.id, identity.gen, func(*conn.Conn) {
+	if err := g.SubmitConn(1, identity.id, identity.gen, func(*connection.Conn) {
 		called <- struct{}{}
 	}); err != nil {
 		t.Fatalf("SubmitConn valid: %v", err)
@@ -556,7 +554,7 @@ func TestEventLoopGroupSubmitConnRoutesAndDropsStale(t *testing.T) {
 	}
 
 	staleCalled := make(chan struct{}, 1)
-	if err := g.SubmitConn(1, identity.id, identity.gen+1, func(*conn.Conn) {
+	if err := g.SubmitConn(1, identity.id, identity.gen+1, func(*connection.Conn) {
 		staleCalled <- struct{}{}
 	}); err != nil {
 		t.Fatalf("SubmitConn stale: %v", err)
@@ -899,7 +897,7 @@ func TestRegistrationRunningPanicOwnsAndClosesFD(t *testing.T) {
 	defer unix.Close(fds[1])
 	result := make(chan error, 1)
 	go func() {
-		result <- l.RegisterAccepted(fds[0], handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
+		result <- l.RegisterAccepted(fds[0], connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	}()
 	var reg *registration
 	select {
@@ -1043,7 +1041,7 @@ func TestRegisterAcceptedCancelledOnFatalExitClosesFD(t *testing.T) {
 	defer unix.Close(fds[1])
 	result := make(chan error, 1)
 	go func() {
-		result <- l.RegisterAccepted(fds[0], handler.HandlerFunc(func(handler.Connection, packet.PacketView) {}))
+		result <- l.RegisterAccepted(fds[0], connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	}()
 	close(release)
 	select {
@@ -1099,15 +1097,15 @@ func TestNewGroupExplicitLoopCount(t *testing.T) {
 }
 
 type lifecycleRecorder struct {
-	handler.HandlerFunc
+	connection.HandlerFunc
 	opens  atomic.Int32
 	closes atomic.Int32
 	cause  atomic.Value // stores error
 }
 
-func (r *lifecycleRecorder) OnOpen(c handler.Connection) { r.opens.Add(1) }
+func (r *lifecycleRecorder) OnOpen(c connection.Connection) { r.opens.Add(1) }
 
-func (r *lifecycleRecorder) OnClose(c handler.Connection, cause error) {
+func (r *lifecycleRecorder) OnClose(c connection.Connection, cause error) {
 	r.closes.Add(1)
 	if cause != nil {
 		r.cause.Store(cause)
@@ -1192,7 +1190,7 @@ func TestCodecFactoryInjected(t *testing.T) {
 	defer unix.Close(fds[1])
 
 	loop := g.Pick()
-	if err := loop.RegisterAccepted(fds[0], handler.HandlerFunc(func(handler.Connection, packet.PacketView) {})); err != nil {
+	if err := loop.RegisterAccepted(fds[0], connection.HandlerFunc(func(connection.Connection, packet.PacketView) {})); err != nil {
 		t.Fatalf("RegisterAccepted: %v", err)
 	}
 	if !factoryCalled.Load() {
