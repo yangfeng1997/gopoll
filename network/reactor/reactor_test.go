@@ -180,9 +180,8 @@ func TestFatalLoopErrorTriggersAsyncReactorShutdown(t *testing.T) {
 func TestAcceptorPermanentFailureTriggersShutdownAndWaitError(t *testing.T) {
 	r := testReactor(connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	r.setAcceptor(func(fd int, onAccept acceptor.OnAccept, opt option.ListenerOption, onFatal acceptor.OnFatal) *acceptor.Acceptor {
-		return acceptor.NewWithConfig(fd, onAccept, opt, acceptor.Config{
-			OnFatal: onFatal,
-			Accept:  func(int, int) (int, unix.Sockaddr, error) { return -1, nil, unix.EBADF },
+		return acceptor.NewWithDeps(fd, onAccept, onFatal, opt, acceptor.Deps{
+			Accept: func(int, int) (int, unix.Sockaddr, error) { return -1, nil, unix.EBADF },
 		})
 	})
 	if _, err := r.Listen(); err != nil {

@@ -131,7 +131,7 @@ func (r *Reactor) Listen() (net.Addr, error) {
 	newAcceptor := r.acceptorForTest
 	if newAcceptor == nil {
 		newAcceptor = func(fd int, onAccept acceptor.OnAccept, opt option.ListenerOption, onFatal acceptor.OnFatal) *acceptor.Acceptor {
-			return acceptor.NewWithConfig(fd, onAccept, opt, acceptor.Config{OnFatal: onFatal})
+			return acceptor.New(fd, onAccept, onFatal, opt)
 		}
 	}
 	acc := newAcceptor(ln.FD(), func(fd int, _ unix.Sockaddr) error {

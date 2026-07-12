@@ -54,7 +54,7 @@ func TestAcceptorAcceptsOneConnection(t *testing.T) {
 		accepted <- fd2
 		// Keep the fd open until the test reads it; we close it below.
 		return nil
-	}, opt)
+	}, nil, opt)
 	if err := acc.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -78,7 +78,7 @@ func TestAcceptorAcceptsOneConnection(t *testing.T) {
 }
 
 func TestAcceptorStopBeforeStart(t *testing.T) {
-	acc := New(-1, func(int, unix.Sockaddr) error { return nil }, option.ListenerOption{})
+	acc := New(-1, func(int, unix.Sockaddr) error { return nil }, nil, option.ListenerOption{})
 	done := make(chan struct{})
 	go func() {
 		acc.Stop()
@@ -95,7 +95,7 @@ func TestAcceptorStopBeforeStart(t *testing.T) {
 }
 
 func TestAcceptorDoubleStart(t *testing.T) {
-	acc := New(-1, func(int, unix.Sockaddr) error { return nil }, option.ListenerOption{})
+	acc := New(-1, func(int, unix.Sockaddr) error { return nil }, nil, option.ListenerOption{})
 	if err := acc.Start(); err != nil {
 		t.Fatalf("first Start: %v", err)
 	}
@@ -106,7 +106,24 @@ func TestAcceptorDoubleStart(t *testing.T) {
 }
 
 func TestAcceptorConcurrentStopHasSingleTeardownOwner(t *testing.T) {
-	acc := New(-1, func(int, unix.Sockaddr) error { return nil }, option.ListenerOption{})
+	// 真实监听 socket：loop 阻塞在 accept4 等待连接，不会自终止，
+	// 使 32 个 Stop 成为唯一的 teardown 发起者，wakeFD 必然被首个 Stop 调用
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	defer unix.Close(fd)
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		t.Fatalf("SO_REUSEADDR: %v", err)
+	}
+	if err := unix.Bind(fd, &unix.SockaddrInet4{Port: 0, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if err := unix.Listen(fd, 8); err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	acc := New(fd, func(int, unix.Sockaddr) error { return nil }, nil, option.ListenerOption{})
 	var wakeCount atomic.Int32
 	var closeCount atomic.Int32
 	wakeStarted := make(chan struct{})
@@ -153,7 +170,7 @@ func TestAcceptorConcurrentStopHasSingleTeardownOwner(t *testing.T) {
 
 func TestAcceptorConcurrentStartStop(t *testing.T) {
 	for range 100 {
-		acc := New(-1, func(int, unix.Sockaddr) error { return nil }, option.ListenerOption{})
+		acc := New(-1, func(int, unix.Sockaddr) error { return nil }, nil, option.ListenerOption{})
 		startResult := make(chan error, 1)
 		go func() { startResult <- acc.Start() }()
 		go acc.Stop()
@@ -164,13 +181,13 @@ func TestAcceptorConcurrentStartStop(t *testing.T) {
 
 func TestAcceptorResourceExhaustionRetriesAndStopWakesBackoff(t *testing.T) {
 	var calls atomic.Int32
-	acc := NewWithConfig(-1, func(int, unix.Sockaddr) error { return nil }, option.ListenerOption{}, Config{
+	acc := NewWithDeps(-1, func(int, unix.Sockaddr) error { return nil }, nil, option.ListenerOption{}, Deps{
 		Accept: func(int, int) (int, unix.Sockaddr, error) {
 			calls.Add(1)
 			return -1, nil, unix.EMFILE
 		},
-		RetryBase: time.Second,
-		RetryMax:  time.Second,
+		RetryMin: time.Second,
+		RetryMax: time.Second,
 	})
 	if err := acc.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -201,12 +218,11 @@ func TestAcceptorFatalCallbackMaySynchronouslyStopAndWait(t *testing.T) {
 	injected := unix.EBADF
 	callbackDone := make(chan error, 1)
 	var acc *Acceptor
-	acc = NewWithConfig(-1, func(int, unix.Sockaddr) error { return nil }, option.ListenerOption{}, Config{
-		OnFatal: func(err error) {
-			acc.Stop()
-			acc.Wait()
-			callbackDone <- err
-		},
+	acc = NewWithDeps(-1, func(int, unix.Sockaddr) error { return nil }, func(err error) {
+		acc.Stop()
+		acc.Wait()
+		callbackDone <- err
+	}, option.ListenerOption{}, Deps{
 		Accept: func(int, int) (int, unix.Sockaddr, error) { return -1, nil, injected },
 	})
 	if err := acc.Start(); err != nil {
@@ -227,9 +243,8 @@ func TestAcceptorFatalCallbackMaySynchronouslyStopAndWait(t *testing.T) {
 func TestAcceptorPermanentFailureReportsFatalWithoutStopDeadlock(t *testing.T) {
 	injected := unix.EBADF
 	fatal := make(chan error, 1)
-	acc := NewWithConfig(-1, func(int, unix.Sockaddr) error { return nil }, option.ListenerOption{}, Config{
-		OnFatal: func(err error) { fatal <- err },
-		Accept:  func(int, int) (int, unix.Sockaddr, error) { return -1, nil, injected },
+	acc := NewWithDeps(-1, func(int, unix.Sockaddr) error { return nil }, func(err error) { fatal <- err }, option.ListenerOption{}, Deps{
+		Accept: func(int, int) (int, unix.Sockaddr, error) { return -1, nil, injected },
 	})
 	if err := acc.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -256,9 +271,8 @@ func TestAcceptorPermanentFailureReportsFatalWithoutStopDeadlock(t *testing.T) {
 
 func TestAcceptorNormalStopDoesNotReportFatal(t *testing.T) {
 	var calls atomic.Int32
-	acc := NewWithConfig(-1, func(int, unix.Sockaddr) error { return nil }, option.ListenerOption{}, Config{
-		OnFatal: func(error) { calls.Add(1) },
-		Accept:  func(int, int) (int, unix.Sockaddr, error) { return -1, nil, unix.EAGAIN },
+	acc := NewWithDeps(-1, func(int, unix.Sockaddr) error { return nil }, func(error) { calls.Add(1) }, option.ListenerOption{}, Deps{
+		Accept: func(int, int) (int, unix.Sockaddr, error) { return -1, nil, unix.EAGAIN },
 	})
 	if err := acc.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -272,17 +286,8 @@ func TestAcceptorNormalStopDoesNotReportFatal(t *testing.T) {
 
 func TestAcceptorStartReturnsEventfdError(t *testing.T) {
 	injected := errors.New("eventfd injected failure")
-	createEventfdMu.Lock()
-	original := createEventfd
-	createEventfd = func(uint, int) (int, error) { return -1, injected }
-	createEventfdMu.Unlock()
-	defer func() {
-		createEventfdMu.Lock()
-		createEventfd = original
-		createEventfdMu.Unlock()
-	}()
-
-	acc := New(-1, func(int, unix.Sockaddr) error { return nil }, option.ListenerOption{})
+	acc := New(-1, func(int, unix.Sockaddr) error { return nil }, nil, option.ListenerOption{})
+	acc.eventfdFactory = func() (int, error) { return -1, injected }
 	if err := acc.Start(); !errors.Is(err, injected) {
 		t.Fatalf("Start error = %v, want injected error", err)
 	}
@@ -316,7 +321,7 @@ func TestApplyAcceptedOptionsNoTCPForUDS(t *testing.T) {
 	acc := New(fd, func(fd2 int, _ unix.Sockaddr) error {
 		accepted <- fd2
 		return nil
-	}, opt)
+	}, nil, opt)
 	if err := acc.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}

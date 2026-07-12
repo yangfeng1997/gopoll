@@ -29,16 +29,9 @@ const (
 	stateStopped
 )
 
-var (
-	createEventfdMu sync.RWMutex
-	// createEventfd 是 eventfd 创建的测试接缝，替换后不能并行运行且须在返回前恢复
-	createEventfd = unix.Eventfd
-)
-
+// newEventfd 是 eventfdFactory 的默认实现，创建非阻塞、close-on-exec 的 eventfd
 func newEventfd() (int, error) {
-	createEventfdMu.RLock()
-	defer createEventfdMu.RUnlock()
-	return createEventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	return unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 }
 
 // Acceptor 针对监听 fd 运行 accept4 循环，通过 poll(2) 在 listenFD+eventfd 上阻塞
@@ -49,81 +42,64 @@ type Acceptor struct {
 	onFatal  OnFatal
 	opt      option.ListenerOption
 
-	mu         sync.Mutex
-	state      lifecycleState
-	eventfd    int
-	stopDone   chan struct{}
-	fatalDone  chan struct{}
-	stopped    atomic.Bool
-	fatalOnce  sync.Once
-	finishOnce sync.Once
+	mu        sync.Mutex
+	state     lifecycleState
+	eventfd   int
+	stopDone  chan struct{}
+	stopped   atomic.Bool
+	stopOnce  sync.Once
+	fatalOnce sync.Once
+	fatalErr  error
 
-	wakeFD            func(int)
-	closeFD           func(int) error
-	accept            func(int, int) (int, unix.Sockaddr, error)
-	retryBase         time.Duration
-	retryMax          time.Duration
-	beforeAccept      func()
-	beforeAcceptError func(error)
-	terminalErr       error
+	// 测试接缝：wakeFD/closeFD/eventfdFactory 为可直接替换的接缝（Start 前注入或运行期篡改）；
+	// accept/retryMin/retryMax 为构造期接缝，经 Deps 在 NewWithDeps 时设定
+	wakeFD         func(int)
+	closeFD        func(int) error
+	eventfdFactory func() (int, error)
+	accept         func(int, int) (int, unix.Sockaddr, error) // (listenFD, flags) → (acceptedFD, sockaddr)
+	retryMin       time.Duration
+	retryMax       time.Duration
 }
 
 // New 创建一个绑定到 listenFD 的 Acceptor，Listener 拥有 listenFD
-func New(listenFD int, onAccept OnAccept, opt option.ListenerOption) *Acceptor {
-	return NewWithConfig(listenFD, onAccept, opt, Config{})
+// onFatal 在 accept 循环遇到不可恢复错误时调用，传 nil 表示不回调
+func New(listenFD int, onAccept OnAccept, onFatal OnFatal, opt option.ListenerOption) *Acceptor {
+	return &Acceptor{
+		listenFD:       listenFD,
+		onAccept:       onAccept,
+		onFatal:        onFatal,
+		opt:            opt,
+		eventfd:        -1,
+		stopDone:       make(chan struct{}),
+		wakeFD:         wakeEventfd,
+		closeFD:        unix.Close,
+		eventfdFactory: newEventfd,
+		accept:         unix.Accept4,
+		retryMin:       5 * time.Millisecond,
+		retryMax:       100 * time.Millisecond,
+	}
 }
 
-// Config 携带测试接缝与致命回调，生产代码用 New 即可
-type Config struct {
-	OnFatal           OnFatal
-	WakeFD            func(int)
-	CloseFD           func(int) error
-	Accept            func(int, int) (int, unix.Sockaddr, error)
-	RetryBase         time.Duration
-	RetryMax          time.Duration
-	BeforeAccept      func()
-	BeforeAcceptError func(error)
+// Deps 携带测试接缝与可调参数，生产代码用 New 即可
+type Deps struct {
+	Accept   func(int, int) (int, unix.Sockaddr, error)
+	RetryMin time.Duration
+	RetryMax time.Duration
 }
 
-// NewWithConfig 创建 Acceptor 并应用 Config 中的测试接缝与回调
-func NewWithConfig(listenFD int, onAccept OnAccept, opt option.ListenerOption, cfg Config) *Acceptor {
-	a := &Acceptor{
-		listenFD:  listenFD,
-		onAccept:  onAccept,
-		onFatal:   cfg.OnFatal,
-		opt:       opt,
-		eventfd:   -1,
-		stopDone:  make(chan struct{}),
-		fatalDone: make(chan struct{}),
-		wakeFD:    wakeEventfd,
-		closeFD:   unix.Close,
-		accept:    unix.Accept4,
-		retryBase: 5 * time.Millisecond,
-		retryMax:  100 * time.Millisecond,
+// NewWithDeps 在 New 基础上应用 Deps 中的测试接缝
+func NewWithDeps(listenFD int, onAccept OnAccept, onFatal OnFatal, opt option.ListenerOption, deps Deps) *Acceptor {
+	a := New(listenFD, onAccept, onFatal, opt)
+	if deps.Accept != nil {
+		a.accept = deps.Accept
 	}
-	if cfg.WakeFD != nil {
-		a.wakeFD = cfg.WakeFD
+	if deps.RetryMin > 0 {
+		a.retryMin = deps.RetryMin
 	}
-	if cfg.CloseFD != nil {
-		a.closeFD = cfg.CloseFD
+	if deps.RetryMax > 0 {
+		a.retryMax = deps.RetryMax
 	}
-	if cfg.Accept != nil {
-		a.accept = cfg.Accept
-	}
-	if cfg.RetryBase > 0 {
-		a.retryBase = cfg.RetryBase
-	}
-	if cfg.RetryMax > 0 {
-		a.retryMax = cfg.RetryMax
-	}
-	a.beforeAccept = cfg.BeforeAccept
-	a.beforeAcceptError = cfg.BeforeAcceptError
 	return a
-}
-
-// SetFatal 配置致命错误回调，在 accept 循环遇到不可恢复错误时调用
-func (a *Acceptor) SetFatal(fn OnFatal) {
-	a.onFatal = fn
 }
 
 // Start 创建唤醒 eventfd 并启动 accept 循环
@@ -136,17 +112,15 @@ func (a *Acceptor) Start() error {
 	if a.onAccept == nil {
 		a.state = stateStopped
 		a.stopped.Store(true)
-		a.finishOnce.Do(func() { close(a.stopDone) })
-		close(a.fatalDone)
+		a.stopOnce.Do(func() { close(a.stopDone) })
 		return fmt.Errorf("%w: nil accept callback", neterr.ErrInvalidOption)
 	}
-	efd, err := newEventfd()
+	efd, err := a.eventfdFactory()
 	if err != nil {
 		a.state = stateStopped
 		a.eventfd = -1
 		a.stopped.Store(true)
-		a.finishOnce.Do(func() { close(a.stopDone) })
-		close(a.fatalDone)
+		a.stopOnce.Do(func() { close(a.stopDone) })
 		return err
 	}
 	a.eventfd = efd
@@ -162,7 +136,7 @@ func (a *Acceptor) Stop() {
 	case stateNew:
 		a.state = stateStopped
 		a.stopped.Store(true)
-		a.finishOnce.Do(func() { close(a.stopDone) })
+		a.stopOnce.Do(func() { close(a.stopDone) })
 		a.mu.Unlock()
 		return
 	case stateRunning:
@@ -177,7 +151,9 @@ func (a *Acceptor) Stop() {
 	<-stopDone
 }
 
-// Wait 等待循环终止和终止回调完成
+// Wait 阻塞至 accept 循环退出（stopDone 关闭）。onFatal 回调异步触发且至多一次，
+// 不由 Wait 等待——这是为支持 onFatal 内 reentrant 调用 Stop/Wait 的有意设计；
+// 致命错误在 onFatal 内、触发上层 Shutdown 前已落盘到上层状态，故无需在此同步
 func (a *Acceptor) Wait() {
 	<-a.stopDone
 }
@@ -192,24 +168,18 @@ func wakeEventfd(efd int) {
 }
 
 func (a *Acceptor) loop(efd int) {
-	var terminal error
-	defer func() { a.finishLoop(efd, terminal) }()
-	backoff := a.retryBase
+	var fatal error
+	defer func() { a.teardown(efd, fatal) }()
+	backoff := a.retryMin
 	for {
 		if a.stopped.Load() {
 			return
 		}
-		if a.beforeAccept != nil {
-			a.beforeAccept()
-		}
 		fd, sa, err := a.accept(a.listenFD, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
 		if err != nil {
-			if a.beforeAcceptError != nil {
-				a.beforeAcceptError(err)
-			}
 			switch {
 			case errors.Is(err, unix.EAGAIN), errors.Is(err, unix.EWOULDBLOCK):
-				backoff = a.retryBase
+				backoff = a.retryMin
 				if !a.awaitReadable(efd) {
 					return
 				}
@@ -224,12 +194,12 @@ func (a *Acceptor) loop(efd int) {
 					backoff = a.retryMax
 				}
 			default:
-				terminal = fmt.Errorf("acceptor: accept4: %w", err)
+				fatal = fmt.Errorf("acceptor: accept4: %w", err)
 				return
 			}
 			continue
 		}
-		backoff = a.retryBase
+		backoff = a.retryMin
 		if err := applyAcceptedOptions(fd, a.opt); err != nil {
 			_ = unix.Close(fd)
 			continue
@@ -244,14 +214,16 @@ func isResourceExhaustion(err error) bool {
 		errors.Is(err, unix.ENOBUFS) || errors.Is(err, unix.ENOMEM)
 }
 
-func (a *Acceptor) setTerminal(err error) {
+// recordFatal 累积会在 teardown 时经 onFatal 上报的致命错误，停机后丢弃
+func (a *Acceptor) recordFatal(err error) {
 	if err != nil && !a.stopped.Load() {
-		a.terminalErr = errors.Join(a.terminalErr, err)
+		a.fatalErr = errors.Join(a.fatalErr, err)
 	}
 }
 
-func (a *Acceptor) finishLoop(efd int, terminal error) {
-	terminal = errors.Join(terminal, a.terminalErr)
+// teardown 关闭 eventfd、推进生命周期到 stopped，并按需触发 onFatal 回调
+func (a *Acceptor) teardown(efd int, fatal error) {
+	fatal = errors.Join(fatal, a.fatalErr)
 	if efd >= 0 {
 		_ = a.closeFD(efd)
 	}
@@ -259,18 +231,16 @@ func (a *Acceptor) finishLoop(efd int, terminal error) {
 	a.eventfd = -1
 	a.state = stateStopped
 	a.stopped.Store(true)
-	a.finishOnce.Do(func() { close(a.stopDone) })
+	a.stopOnce.Do(func() { close(a.stopDone) })
 	a.mu.Unlock()
 
-	if terminal == nil || a.onFatal == nil {
-		close(a.fatalDone)
+	if fatal == nil || a.onFatal == nil {
 		return
 	}
 	a.fatalOnce.Do(func() {
 		go func() {
-			defer close(a.fatalDone)
 			defer func() { _ = recover() }()
-			a.onFatal(terminal)
+			a.onFatal(fatal)
 		}()
 	})
 }
@@ -289,7 +259,7 @@ func (a *Acceptor) awaitRetry(efd int, delay time.Duration) bool {
 			continue
 		}
 		if err != nil {
-			a.setTerminal(fmt.Errorf("acceptor: retry poll: %w", err))
+			a.recordFatal(fmt.Errorf("acceptor: retry poll: %w", err))
 			return false
 		}
 		return n == 0 && !a.stopped.Load()
@@ -310,7 +280,7 @@ func (a *Acceptor) awaitReadable(efd int) bool {
 			if err == unix.EINTR {
 				continue
 			}
-			a.setTerminal(fmt.Errorf("acceptor: readiness poll: %w", err))
+			a.recordFatal(fmt.Errorf("acceptor: readiness poll: %w", err))
 			return false
 		}
 		if n == 0 {
