@@ -17,6 +17,8 @@ import (
 	"gopoll/network/reactor"
 )
 
+// benchQPS 的 network 是本库网络类型，仅支持 "tcp"/"uds"
+// 拨号时 UDS 需用标准库的 "unix"
 func benchQPS(t testing.TB, network, addr string, loops, conns int, dur time.Duration) (qps float64) {
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = loops
@@ -30,11 +32,13 @@ func benchQPS(t testing.TB, network, addr string, loops, conns int, dur time.Dur
 		t.Fatalf("Listen: %v", err)
 	}
 	dialAddr := listenAddr.String()
+	dialNetwork := network
 	if ua, ok := listenAddr.(*net.UnixAddr); ok {
 		dialAddr = ua.Name
+		dialNetwork = "unix"
 	}
 	defer func() { _ = r.GracefulShutdown(); _ = r.Wait() }()
-	if network == "unix" {
+	if network == "uds" {
 		defer os.Remove(addr)
 	}
 
@@ -42,7 +46,7 @@ func benchQPS(t testing.TB, network, addr string, loops, conns int, dur time.Dur
 	respSz := len(frame)
 	clients := make([]net.Conn, conns)
 	for i := 0; i < conns; i++ {
-		c, err := net.DialTimeout(network, dialAddr, 5*time.Second)
+		c, err := net.DialTimeout(dialNetwork, dialAddr, 5*time.Second)
 		if err != nil {
 			t.Fatalf("Dial %d: %v", i, err)
 		}
@@ -88,7 +92,7 @@ func benchTCPQPS(t testing.TB, loops, conns int, dur time.Duration) float64 {
 	return benchQPS(t, "tcp", "127.0.0.1:0", loops, conns, dur)
 }
 func benchUDSQPS(t testing.TB, loops, conns int, dur time.Duration) float64 {
-	return benchQPS(t, "unix", fmt.Sprintf("/tmp/gopoll-qps-uds-%d.sock", time.Now().UnixNano()), loops, conns, dur)
+	return benchQPS(t, "uds", fmt.Sprintf("/tmp/gopoll-qps-uds-%d.sock", time.Now().UnixNano()), loops, conns, dur)
 }
 
 func readFull(c net.Conn, buf []byte) (int, error) {

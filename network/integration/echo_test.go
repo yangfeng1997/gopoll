@@ -387,7 +387,7 @@ func newUDSEchoReactor(t *testing.T) *reactor.Reactor {
 	path := "/tmp/gopoll-echo-uds-test.sock"
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = 1
-	opt.Listener.Network = "unix"
+	opt.Listener.Network = "uds"
 	opt.Listener.Address = path
 	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WritePacket(p.CmdID, p.Payload)
@@ -642,7 +642,7 @@ func TestUDSDial(t *testing.T) {
 	}
 	path := addr.(*net.UnixAddr).Name
 	got := make(chan connection.Connection, 1)
-	if err := r.Dial("unix", path, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	if err := r.Dial("uds", path, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WritePacket(p.CmdID, p.Payload)
 	}), 2*time.Second, func(c connection.Connection, err error) {
 		if err != nil {

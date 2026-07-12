@@ -157,14 +157,14 @@ func TestListenerConcurrentCloseIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestListenUnixBindsAndAcceptsConnection(t *testing.T) {
+func TestListenUDSBindsAndAcceptsConnection(t *testing.T) {
 	path := "/tmp/gopoll-listener-test.sock"
 	_ = os.Remove(path)
 	defer os.Remove(path)
 
-	l, err := Listen(option.ListenerOption{Network: "unix", Address: path})
+	l, err := Listen(option.ListenerOption{Network: "uds", Address: path})
 	if err != nil {
-		t.Fatalf("Listen unix: %v", err)
+		t.Fatalf("Listen uds: %v", err)
 	}
 	defer l.Close()
 
@@ -175,7 +175,7 @@ func TestListenUnixBindsAndAcceptsConnection(t *testing.T) {
 	if unixAddr.Name != path {
 		t.Fatalf("Addr.Name = %s, want %s", unixAddr.Name, path)
 	}
-	// Dial the socket to confirm it's listening.
+	// 拨号确认 socket 已在监听
 	c, err := net.Dial("unix", path)
 	if err != nil {
 		t.Fatalf("Dial unix: %v", err)
@@ -183,23 +183,8 @@ func TestListenUnixBindsAndAcceptsConnection(t *testing.T) {
 	c.Close()
 }
 
-func TestListenUnixpacketBinds(t *testing.T) {
-	path := "/tmp/gopoll-listener-unixpacket-test.sock"
-	_ = os.Remove(path)
-	defer os.Remove(path)
-
-	l, err := Listen(option.ListenerOption{Network: "unixpacket", Address: path})
-	if err != nil {
-		t.Fatalf("Listen unixpacket: %v", err)
-	}
-	defer l.Close()
-	if l.FD() < 0 {
-		t.Fatalf("FD = %d, want >= 0", l.FD())
-	}
-}
-
-func TestListenUnixEmptyPathRejected(t *testing.T) {
-	_, err := Listen(option.ListenerOption{Network: "unix", Address: ""})
+func TestListenUDSEmptyPathRejected(t *testing.T) {
+	_, err := Listen(option.ListenerOption{Network: "uds", Address: ""})
 	if !errors.Is(err, neterr.ErrInvalidOption) {
 		t.Fatalf("err = %v, want ErrInvalidOption", err)
 	}

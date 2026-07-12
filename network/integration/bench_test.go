@@ -97,7 +97,7 @@ func BenchmarkUDSEchoPingPong(b *testing.B) {
 	path := "/tmp/gopoll-bench-uds.sock"
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = 1
-	opt.Listener.Network = "unix"
+	opt.Listener.Network = "uds"
 	opt.Listener.Address = path
 	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WriteDirect(p.CmdID, p.Payload)

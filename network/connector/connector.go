@@ -34,13 +34,13 @@ type Result struct {
 // CreateAndConnect 创建适用于该网络的非阻塞、close-on-exec socket，并发起非阻塞 connect(2)
 // 返回的 fd 归调用者所有，发生任何错误时 fd 会被关闭并返回非 nil 错误
 //
-// 支持的网络类型："tcp"、"tcp4"（IPv4 流）、"unix"（AF_UNIX 流）
+// 支持的网络类型：""/"tcp"/"tcp4"（IPv4 流）、"uds"（AF_UNIX 流）
 // TCP socket 会设置 TCP_NODELAY，UDS socket 保留默认选项
 func CreateAndConnect(network, address string) (*Result, error) {
 	switch network {
 	case "", "tcp", "tcp4":
 		return connectTCP4(address)
-	case "unix":
+	case "uds":
 		return connectUnix(address)
 	default:
 		return nil, fmt.Errorf("%w: unsupported connector network %q", neterr.ErrInvalidOption, network)

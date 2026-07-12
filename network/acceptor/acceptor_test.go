@@ -312,7 +312,7 @@ func TestApplyAcceptedOptionsNoTCPForUDS(t *testing.T) {
 	}
 
 	accepted := make(chan int, 1)
-	opt := option.ListenerOption{Network: "unix"}
+	opt := option.ListenerOption{Network: "uds"}
 	acc := New(fd, func(fd2 int, _ unix.Sockaddr) error {
 		accepted <- fd2
 		return nil

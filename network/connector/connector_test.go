@@ -87,9 +87,9 @@ func TestCreateAndConnectUnix(t *testing.T) {
 	}
 	defer ln.Close()
 
-	res, err := CreateAndConnect("unix", path)
+	res, err := CreateAndConnect("uds", path)
 	if err != nil {
-		t.Fatalf("CreateAndConnect unix: %v", err)
+		t.Fatalf("CreateAndConnect uds: %v", err)
 	}
 	defer unix.Close(res.FD)
 	if res.Outcome != OutcomeImmediate && res.Outcome != OutcomeInProgress {

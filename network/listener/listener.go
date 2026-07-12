@@ -24,22 +24,19 @@ type Listener struct {
 	fd int
 }
 
-// Listen 创建一个 TCP IPv4 监听 socket。支持的网络类型为 "tcp"
-// 和 "tcp4"。空地址表示 ":0"；空主机绑定 IPv4 通配地址。
+// Listen 创建一个监听 socket，仅支持 TCP IPv4 与 UDS 两种网络类型
+// ""/"tcp"/"tcp4" 均表示 TCP IPv4，"uds" 表示 Unix domain socket
+// TCP 空地址表示 ":0"，空主机绑定 IPv4 通配地址
 // 非字面量或非 IPv4 主机将被拒绝，因为 DNS 和 IPv6 不在本 listener
 // 当前范围内
 func Listen(opt option.ListenerOption) (*Listener, error) {
-	network := opt.Network
-	if network == "" {
-		network = "tcp"
-	}
-	switch network {
-	case "tcp", "tcp4":
+	switch opt.Network {
+	case "", "tcp", "tcp4":
 		return listenTCP4(opt)
-	case "unix", "unixpacket":
+	case "uds":
 		return listenUnix(opt)
 	default:
-		return nil, fmt.Errorf("%w: unsupported listener network %q", neterr.ErrInvalidOption, network)
+		return nil, fmt.Errorf("%w: unsupported listener network %q", neterr.ErrInvalidOption, opt.Network)
 	}
 }
 
@@ -122,23 +119,19 @@ func (l *Listener) FD() int {
 func listenUnix(opt option.ListenerOption) (*Listener, error) {
 	path := opt.Address
 	if path == "" {
-		return nil, fmt.Errorf("%w: unix listener requires a non-empty socket path", neterr.ErrInvalidOption)
+		return nil, fmt.Errorf("%w: uds listener requires a non-empty socket path", neterr.ErrInvalidOption)
 	}
 	// 删除残留的 socket 文件，避免 bind 因 EADDRINUSE 失败
 	_ = os.Remove(path)
 
-	sockType := unix.SOCK_STREAM
-	if opt.Network == "unixpacket" {
-		sockType = unix.SOCK_SEQPACKET
-	}
-	fd, err := unix.Socket(unix.AF_UNIX, sockType|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
-		return nil, fmt.Errorf("listener: unix socket: %w", err)
+		return nil, fmt.Errorf("listener: uds socket: %w", err)
 	}
 	sa := &unix.SockaddrUnix{Name: path}
 	if err := unix.Bind(fd, sa); err != nil {
 		safeClose(fd)
-		return nil, fmt.Errorf("listener: unix bind %s: %w", path, err)
+		return nil, fmt.Errorf("listener: uds bind %s: %w", path, err)
 	}
 	backlog := opt.Backlog
 	if backlog <= 0 {
@@ -146,12 +139,12 @@ func listenUnix(opt option.ListenerOption) (*Listener, error) {
 	}
 	if err := unix.Listen(fd, backlog); err != nil {
 		safeClose(fd)
-		return nil, fmt.Errorf("listener: unix listen: %w", err)
+		return nil, fmt.Errorf("listener: uds listen: %w", err)
 	}
 	addr, err := unix.Getsockname(fd)
 	if err != nil {
 		safeClose(fd)
-		return nil, fmt.Errorf("listener: unix getsockname: %w", err)
+		return nil, fmt.Errorf("listener: uds getsockname: %w", err)
 	}
 	unixAddr, ok := addr.(*unix.SockaddrUnix)
 	if !ok {
@@ -160,7 +153,7 @@ func listenUnix(opt option.ListenerOption) (*Listener, error) {
 	}
 	return &Listener{
 		fd:   fd,
-		Addr: &net.UnixAddr{Name: unixAddr.Name, Net: opt.Network},
+		Addr: &net.UnixAddr{Name: unixAddr.Name, Net: "uds"},
 	}, nil
 }
 

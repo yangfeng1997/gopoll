@@ -326,7 +326,7 @@ func (a *Acceptor) awaitReadable(efd int) bool {
 }
 
 func applyAcceptedOptions(fd int, opt option.ListenerOption) error {
-	if opt.Network == "unix" || opt.Network == "unixpacket" {
+	if opt.Network == "uds" {
 		return nil
 	}
 	if err := unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1); err != nil {

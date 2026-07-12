@@ -124,6 +124,14 @@ func DefaultNetworkOption() NetworkOption {
 }
 
 func (o NetworkOption) Normalize() NetworkOption {
+	// 网络类型仅支持 TCP IPv4 与 UDS：""/"tcp"/"tcp4" 统一为 "tcp4"，"uds" 保持
+	// 其他值原样保留，由 listener/connector 拒绝
+	switch o.Listener.Network {
+	case "", "tcp", "tcp4":
+		o.Listener.Network = "tcp4"
+	case "uds":
+		o.Listener.Network = "uds"
+	}
 	if o.EventLoop.NumEventLoop <= 0 {
 		o.EventLoop.NumEventLoop = runtime.GOMAXPROCS(0)
 	}
