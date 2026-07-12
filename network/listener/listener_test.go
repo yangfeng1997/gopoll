@@ -22,7 +22,7 @@ func TestListenTCP4BindsActualPort(t *testing.T) {
 		Address: "127.0.0.1:0",
 		Backlog: 64,
 	}
-	l, err := Listen(opt)
+	l, err := New(opt)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -46,18 +46,18 @@ func TestListenTCP4BindsActualPort(t *testing.T) {
 }
 
 func TestListenRejectsUnsupportedNetwork(t *testing.T) {
-	_, err := Listen(option.ListenerOption{Network: "udp", Address: "127.0.0.1:0"})
+	_, err := New(option.ListenerOption{Network: "udp", Address: "127.0.0.1:0"})
 	if !errors.Is(err, neterr.ErrInvalidOption) {
 		t.Fatalf("err = %v, want ErrInvalidOption for udp", err)
 	}
-	_, err = Listen(option.ListenerOption{Network: "sctp", Address: "127.0.0.1:0"})
+	_, err = New(option.ListenerOption{Network: "sctp", Address: "127.0.0.1:0"})
 	if !errors.Is(err, neterr.ErrInvalidOption) {
 		t.Fatalf("err = %v, want ErrInvalidOption for sctp", err)
 	}
 }
 
 func TestListenBadAddress(t *testing.T) {
-	_, err := Listen(option.ListenerOption{Network: "tcp", Address: "not-a-valid-addr", Backlog: 64})
+	_, err := New(option.ListenerOption{Network: "tcp", Address: "not-a-valid-addr", Backlog: 64})
 	if !errors.Is(err, neterr.ErrInvalidOption) {
 		t.Fatalf("Listen bad address error = %v, want ErrInvalidOption", err)
 	}
@@ -76,7 +76,7 @@ func TestListenAddressValidation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Listen(option.ListenerOption{Network: tt.network, Address: tt.address})
+			_, err := New(option.ListenerOption{Network: tt.network, Address: tt.address})
 			if !errors.Is(err, neterr.ErrInvalidOption) {
 				t.Fatalf("Listen error = %v, want ErrInvalidOption", err)
 			}
@@ -85,7 +85,7 @@ func TestListenAddressValidation(t *testing.T) {
 }
 
 func TestListenEmptyAddressBindsWildcard(t *testing.T) {
-	l, err := Listen(option.ListenerOption{Network: "tcp", Address: ""})
+	l, err := New(option.ListenerOption{Network: "tcp", Address: ""})
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestListenEmptyAddressBindsWildcard(t *testing.T) {
 }
 
 func TestListenerSecondCloseDoesNotCloseReusedFD(t *testing.T) {
-	l, err := Listen(option.ListenerOption{Network: "tcp", Address: "127.0.0.1:0"})
+	l, err := New(option.ListenerOption{Network: "tcp", Address: "127.0.0.1:0"})
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestListenerSecondCloseDoesNotCloseReusedFD(t *testing.T) {
 }
 
 func TestListenerConcurrentCloseIsIdempotent(t *testing.T) {
-	l, err := Listen(option.ListenerOption{Network: "tcp", Address: "127.0.0.1:0"})
+	l, err := New(option.ListenerOption{Network: "tcp", Address: "127.0.0.1:0"})
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -162,7 +162,7 @@ func TestListenUDSBindsAndAcceptsConnection(t *testing.T) {
 	_ = os.Remove(path)
 	defer os.Remove(path)
 
-	l, err := Listen(option.ListenerOption{Network: "uds", Address: path})
+	l, err := New(option.ListenerOption{Network: "uds", Address: path})
 	if err != nil {
 		t.Fatalf("Listen uds: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestListenUDSBindsAndAcceptsConnection(t *testing.T) {
 }
 
 func TestListenUDSEmptyPathRejected(t *testing.T) {
-	_, err := Listen(option.ListenerOption{Network: "uds", Address: ""})
+	_, err := New(option.ListenerOption{Network: "uds", Address: ""})
 	if !errors.Is(err, neterr.ErrInvalidOption) {
 		t.Fatalf("err = %v, want ErrInvalidOption", err)
 	}

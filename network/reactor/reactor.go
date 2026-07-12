@@ -113,7 +113,7 @@ func (r *Reactor) Listen() (net.Addr, error) {
 	if gate := r.listenGateForTest; gate != nil {
 		<-gate
 	}
-	ln, err := listener.Listen(r.opt.Listener)
+	ln, err := listener.New(r.opt.Listener)
 	if err != nil {
 		return nil, r.failStart(startDone, err)
 	}
