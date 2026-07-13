@@ -426,7 +426,7 @@ func TestCleanupRemovesClosedButRegisteredConnection(t *testing.T) {
 		t.Fatalf("Socketpair: %v", err)
 	}
 	defer unix.Close(fds[1])
-	if err := l.registerAccepted(&fdGuard{fd: fds[0]}, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {})); err != nil {
+	if err := l.registerAccepted(&fdGuard{fd: fds[0]}, connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {})); err != nil {
 		t.Fatalf("registerAccepted: %v", err)
 	}
 	owner := l.owners[fds[0]]
@@ -443,8 +443,8 @@ func TestCleanupRemovesClosedButRegisteredConnection(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cleanup looped forever on closed-but-registered connection")
 	}
-	if len(l.connections) != 0 || len(l.owners) != 0 || len(l.conns) != 0 {
-		t.Fatalf("cleanup retained connections/owners/conns = %d/%d/%d", len(l.connections), len(l.owners), len(l.conns))
+	if len(l.owners) != 0 || len(l.conns) != 0 {
+		t.Fatalf("cleanup retained owners/conns = %d/%d", len(l.owners), len(l.conns))
 	}
 	if err := unix.Close(fds[0]); !errors.Is(err, unix.EBADF) {
 		t.Fatalf("connection fd close = %v, want EBADF", err)
@@ -460,12 +460,12 @@ func TestRegisterAcceptedAddReadFailureLeavesNoState(t *testing.T) {
 	// An invalid fd makes the poller's AddRead fail, exercising the failure
 	// path before any global or local map entry is written.
 	invalidFD := -1
-	err := l.registerAccepted(&fdGuard{fd: invalidFD}, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
+	err := l.registerAccepted(&fdGuard{fd: invalidFD}, connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	if err == nil {
 		t.Fatal("registerAccepted with invalid fd unexpectedly succeeded")
 	}
-	if len(l.connections) != 0 || len(l.owners) != 0 || len(l.conns) != 0 {
-		t.Fatalf("registerAccepted failure leaked state: connections=%d owners=%d conns=%d", len(l.connections), len(l.owners), len(l.conns))
+	if len(l.owners) != 0 || len(l.conns) != 0 {
+		t.Fatalf("registerAccepted failure leaked state: owners=%d conns=%d", len(l.owners), len(l.conns))
 	}
 }
 
@@ -480,7 +480,7 @@ func TestLookupLocalRejectsStaleGeneration(t *testing.T) {
 		t.Fatalf("Socketpair: %v", err)
 	}
 	defer unix.Close(fds[1])
-	if err := l.registerAccepted(&fdGuard{fd: fds[0]}, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {})); err != nil {
+	if err := l.registerAccepted(&fdGuard{fd: fds[0]}, connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {})); err != nil {
 		t.Fatalf("registerAccepted: %v", err)
 	}
 	owner := l.owners[fds[0]]
@@ -498,7 +498,17 @@ func TestLookupLocalRejectsStaleGeneration(t *testing.T) {
 	}
 }
 
-func TestEventLoopGroupSubmitConnRoutesAndDropsStale(t *testing.T) {
+// closeSignalHandler 在 OnClose 时发信号，用于在真实 close 事件上同步——
+// 不依赖 TaskQueue 的 ring/cmdRing drain 顺序（owner.Close 走 cmdRing，
+// 而 func-Submit 走 ring，跨 ring 无 FIFO 保证）
+type closeSignalHandler struct{ onClose chan struct{} }
+
+func (h *closeSignalHandler) OnOpen(connection.Connection)                       {}
+func (h *closeSignalHandler) OnPacket(connection.Connection, packet.PacketView)  {}
+func (h *closeSignalHandler) OnClose(connection.Connection, error)               { h.onClose <- struct{}{} }
+func (h *closeSignalHandler) OnError(connection.Connection, error)              {}
+
+func TestConnOffLoopCloseRoutesToOwningLoop(t *testing.T) {
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = 2
 	g := NewGroup(opt)
@@ -516,9 +526,11 @@ func TestEventLoopGroupSubmitConnRoutesAndDropsStale(t *testing.T) {
 		t.Fatalf("Socketpair: %v", err)
 	}
 	defer unix.Close(fds[1])
+	onClose := make(chan struct{}, 1)
+	h := &closeSignalHandler{onClose: onClose}
 	regDone := make(chan error, 1)
 	if err := loop1.Submit(func() {
-		regDone <- loop1.registerAccepted(&fdGuard{fd: fds[0]}, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
+		regDone <- loop1.registerAccepted(&fdGuard{fd: fds[0]}, h)
 	}); err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
@@ -526,51 +538,32 @@ func TestEventLoopGroupSubmitConnRoutesAndDropsStale(t *testing.T) {
 		t.Fatalf("registerAccepted: %v", err)
 	}
 
-	ownerCh := make(chan struct {
-		id  connection.ID
-		gen connection.Generation
-	}, 1)
+	// 取出 owner（owners 是 loop 专有，必须在 loop1 内读取）
+	ownerCh := make(chan *connection.Conn, 1)
 	if err := loop1.Submit(func() {
-		owner := loop1.owners[fds[0]]
-		ownerCh <- struct {
-			id  connection.ID
-			gen connection.Generation
-		}{owner.ID(), owner.Generation()}
+		ownerCh <- loop1.owners[fds[0]]
 	}); err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
-	identity := <-ownerCh
+	owner := <-ownerCh
+	if owner == nil {
+		t.Fatal("owner not found in loop1.owners")
+	}
 
-	called := make(chan struct{}, 1)
-	if err := g.SubmitConn(1, identity.id, identity.gen, func(*connection.Conn) {
-		called <- struct{}{}
-	}); err != nil {
-		t.Fatalf("SubmitConn valid: %v", err)
+	// 从测试 goroutine（非 loop1）发起 Close：经 s.loop.SubmitConnTask 走 per-Conn
+	// 提交路径（cmdRing），验证 off-loop 命令正确路由到 owning loop 并执行。
+	// 用 OnClose 回调当屏障——它在真实 close 事件上同步，与 ring/cmdRing 的
+	// drain 顺序无关
+	if err := owner.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 	select {
-	case <-called:
+	case <-onClose:
 	case <-time.After(time.Second):
-		t.Fatal("SubmitConn with valid identity never invoked task")
+		t.Fatal("off-loop Close did not route to owning loop: OnClose never fired")
 	}
-
-	staleCalled := make(chan struct{}, 1)
-	if err := g.SubmitConn(1, identity.id, identity.gen+1, func(*connection.Conn) {
-		staleCalled <- struct{}{}
-	}); err != nil {
-		t.Fatalf("SubmitConn stale: %v", err)
-	}
-	// Round-trip through the loop with a no-op task to ensure the stale
-	// submission has already been processed (or silently dropped) before
-	// asserting it never invoked the task.
-	syncDone := make(chan struct{}, 1)
-	if err := loop1.Submit(func() { syncDone <- struct{}{} }); err != nil {
-		t.Fatalf("Submit sync: %v", err)
-	}
-	<-syncDone
-	select {
-	case <-staleCalled:
-		t.Fatal("SubmitConn with stale generation invoked task, want silent drop")
-	default:
+	if !owner.IsClosed() {
+		t.Fatal("off-loop Close: conn not marked closed after OnClose fired")
 	}
 }
 
@@ -897,7 +890,7 @@ func TestRegistrationRunningPanicOwnsAndClosesFD(t *testing.T) {
 	defer unix.Close(fds[1])
 	result := make(chan error, 1)
 	go func() {
-		result <- l.RegisterAccepted(fds[0], connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
+		result <- l.RegisterAccepted(fds[0], connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	}()
 	var reg *registration
 	select {
@@ -1041,7 +1034,7 @@ func TestRegisterAcceptedCancelledOnFatalExitClosesFD(t *testing.T) {
 	defer unix.Close(fds[1])
 	result := make(chan error, 1)
 	go func() {
-		result <- l.RegisterAccepted(fds[0], connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
+		result <- l.RegisterAccepted(fds[0], connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	}()
 	close(release)
 	select {
@@ -1097,7 +1090,7 @@ func TestNewGroupExplicitLoopCount(t *testing.T) {
 }
 
 type lifecycleRecorder struct {
-	connection.HandlerFunc
+	connection.EventHandlerFunc
 	opens  atomic.Int32
 	closes atomic.Int32
 	cause  atomic.Value // stores error
@@ -1139,21 +1132,18 @@ func TestOnOpenOnCloseExactlyOnce(t *testing.T) {
 	}
 
 	// Close the connection via the internal path (the owning loop directly).
-	var closed bool
+	// 用 done 屏障确保 close 任务在 Stop 前执行——Run 退出时不保证 drain
+	// 残留任务，Submit+Stop 竞态会让任务被丢。屏障把时序钉死。
+	done := make(chan struct{})
 	_ = l.Submit(func() {
-		owner := l.owners[fds[0]]
-		if owner == nil {
-			return
+		defer close(done)
+		if owner := l.owners[fds[0]]; owner != nil {
+			_ = l.closeConnection(owner, neterr.ErrClosed)
 		}
-		_ = l.closeConnection(owner, neterr.ErrClosed)
-		closed = true
 	})
-	// Wait for the submitted task to execute.
+	<-done
 	_ = l.Stop()
 	_ = l.Wait()
-	if !closed {
-		t.Fatal("close task did not execute")
-	}
 	if n := rec.closes.Load(); n != 1 {
 		t.Fatalf("OnClose calls = %d, want 1", n)
 	}
@@ -1190,7 +1180,7 @@ func TestCodecFactoryInjected(t *testing.T) {
 	defer unix.Close(fds[1])
 
 	loop := g.Pick()
-	if err := loop.RegisterAccepted(fds[0], connection.HandlerFunc(func(connection.Connection, packet.PacketView) {})); err != nil {
+	if err := loop.RegisterAccepted(fds[0], connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {})); err != nil {
 		t.Fatalf("RegisterAccepted: %v", err)
 	}
 	if !factoryCalled.Load() {

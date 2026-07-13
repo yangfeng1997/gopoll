@@ -16,7 +16,7 @@ import (
 
 	"gopoll/network/option"
 	"gopoll/network/packet"
-	"gopoll/network/reactor"
+	"gopoll/network/server"
 )
 
 // freePort probes an ephemeral TCP port by binding to :0, reading the assigned
@@ -84,13 +84,13 @@ func startNetpollEcho(b *testing.B, port int) net.Listener {
 
 // --- gopoll echo server ---
 
-func startGopollEcho(b *testing.B, port int) *reactor.Reactor {
+func startGopollEcho(b *testing.B, port int) *server.Server {
 	b.Helper()
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = 1
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:" + strconv.Itoa(port)
-	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	r := server.New(opt, connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WriteDirect(p.CmdID, p.Payload)
 	}))
 	if _, err := r.Listen(); err != nil {

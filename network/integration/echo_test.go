@@ -18,28 +18,45 @@ import (
 	neterr "gopoll/network/errors"
 	"gopoll/network/option"
 	"gopoll/network/packet"
-	"gopoll/network/reactor"
+	"gopoll/network/client"
+	"gopoll/network/server"
 )
 
-func newEchoReactor(t *testing.T) *reactor.Reactor {
+func newEchoServer(t *testing.T) *server.Server {
 	t.Helper()
-	return newReactor(t, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	return newServer(t, connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WritePacket(p.CmdID, p.Payload)
 	}))
 }
 
-func newReactor(t *testing.T, h connection.Handler) *reactor.Reactor {
+func newServer(t *testing.T, h connection.EventHandler) *server.Server {
 	t.Helper()
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = 1
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:0"
-	r := reactor.New(opt, h)
+	r := server.New(opt, h)
 	t.Cleanup(func() {
 		_ = r.Shutdown()
 		_ = r.Wait()
 	})
 	return r
+}
+
+// newClient 构造并启动一个单 loop 的 Client，用于 dial 测试
+func newClient(t testing.TB) *client.Client {
+	t.Helper()
+	opt := option.DefaultNetworkOption()
+	opt.EventLoop.NumEventLoop = 1
+	c := client.New(opt)
+	if err := c.Start(); err != nil {
+		t.Fatalf("client Start: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = c.Shutdown()
+		_ = c.Wait()
+	})
+	return c
 }
 
 func encodeFrame(cmd packet.CmdID, payload []byte) []byte {
@@ -78,7 +95,7 @@ func readFrame(t *testing.T, conn net.Conn) (cmd packet.CmdID, payload []byte) {
 }
 
 func TestTCPEcho(t *testing.T) {
-	r := newEchoReactor(t)
+	r := newEchoServer(t)
 	addr, err := r.Listen()
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -98,7 +115,7 @@ func TestTCPEcho(t *testing.T) {
 func TestTCPEchoSequentialFramesNoReplay(t *testing.T) {
 	var calls atomic.Int32
 	handled := make(chan packet.CmdID, 2)
-	r := newReactor(t, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	r := newServer(t, connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		calls.Add(1)
 		handled <- p.CmdID
 		_ = c.WritePacket(p.CmdID, p.Payload)
@@ -146,7 +163,7 @@ func TestTCPEchoSequentialFramesNoReplay(t *testing.T) {
 
 func TestTCPEchoHalfPacket(t *testing.T) {
 	handled := make(chan struct{}, 1)
-	r := newReactor(t, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	r := newServer(t, connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		handled <- struct{}{}
 		_ = c.WritePacket(p.CmdID, p.Payload)
 	}))
@@ -183,7 +200,7 @@ func TestTCPEchoHalfPacket(t *testing.T) {
 }
 
 func TestTCPEchoTwoStickyPacketsInOrder(t *testing.T) {
-	r := newEchoReactor(t)
+	r := newEchoServer(t)
 	addr, err := r.Listen()
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -211,7 +228,7 @@ func TestETPartialNextFrameContinuation(t *testing.T) {
 	opt.Connection.ReadBudget = 7
 	opt.Connection.MaxPacketsPerRead = 1
 	var calls atomic.Int32
-	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	r := server.New(opt, connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		calls.Add(1)
 		_ = c.WritePacket(p.CmdID, p.Payload)
 	}))
@@ -234,7 +251,7 @@ func TestETPartialNextFrameContinuation(t *testing.T) {
 }
 
 func TestTCPOverlargeLengthPrefixClosesConnection(t *testing.T) {
-	r := newEchoReactor(t)
+	r := newEchoServer(t)
 	addr, err := r.Listen()
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -260,8 +277,8 @@ func TestTCPOverlargeLengthPrefixClosesConnection(t *testing.T) {
 	}
 }
 
-func TestReactorShutdownClosesActiveConnectionConcurrently(t *testing.T) {
-	r := newEchoReactor(t)
+func TestServerShutdownClosesActiveConnectionConcurrently(t *testing.T) {
+	r := newEchoServer(t)
 	addr, err := r.Listen()
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -302,9 +319,9 @@ func TestReactorShutdownClosesActiveConnectionConcurrently(t *testing.T) {
 	}
 }
 
-func TestReactorShutdownBeforeListenIsIdempotent(t *testing.T) {
+func TestServerShutdownBeforeListenIsIdempotent(t *testing.T) {
 	opt := option.DefaultNetworkOption().Normalize()
-	r := reactor.New(opt, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
+	r := server.New(opt, connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	if err := r.Shutdown(); err != nil {
 		t.Fatalf("first Shutdown: %v", err)
 	}
@@ -316,13 +333,13 @@ func TestReactorShutdownBeforeListenIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestReactorLifecycleValidation(t *testing.T) {
+func TestServerLifecycleValidation(t *testing.T) {
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:0"
 
 	t.Run("nil handler", func(t *testing.T) {
-		r := reactor.New(opt, nil)
+		r := server.New(opt, nil)
 		if _, err := r.Listen(); !errors.Is(err, neterr.ErrInvalidOption) {
 			t.Fatalf("Listen error = %v, want ErrInvalidOption", err)
 		}
@@ -330,7 +347,7 @@ func TestReactorLifecycleValidation(t *testing.T) {
 		_ = r.Wait()
 	})
 	t.Run("double listen", func(t *testing.T) {
-		r := reactor.New(opt, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
+		r := server.New(opt, connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
 		defer func() {
 			_ = r.Shutdown()
 			_ = r.Wait()
@@ -343,7 +360,7 @@ func TestReactorLifecycleValidation(t *testing.T) {
 		}
 	})
 	t.Run("listen after shutdown", func(t *testing.T) {
-		r := reactor.New(opt, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
+		r := server.New(opt, connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
 		if err := r.Shutdown(); err != nil {
 			t.Fatalf("Shutdown: %v", err)
 		}
@@ -356,12 +373,12 @@ func TestReactorLifecycleValidation(t *testing.T) {
 	})
 }
 
-func TestReactorAssignsConnectionsAcrossEventLoops(t *testing.T) {
+func TestServerAssignsConnectionsAcrossEventLoops(t *testing.T) {
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = 2
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:0"
-	r := reactor.New(opt, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
+	r := server.New(opt, connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	t.Cleanup(func() { _ = r.Shutdown(); _ = r.Wait() })
 	addr, err := r.Listen()
 	if err != nil {
@@ -382,14 +399,14 @@ func TestReactorAssignsConnectionsAcrossEventLoops(t *testing.T) {
 	t.Fatalf("connection counts = %v, want [1 1]", r.ConnectionCounts())
 }
 
-func newUDSEchoReactor(t *testing.T) *reactor.Reactor {
+func newUDSEchoServer(t *testing.T) *server.Server {
 	t.Helper()
 	path := "/tmp/gopoll-echo-uds-test.sock"
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = 1
 	opt.Listener.Network = "uds"
 	opt.Listener.Address = path
-	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	r := server.New(opt, connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WritePacket(p.CmdID, p.Payload)
 	}))
 	t.Cleanup(func() {
@@ -409,7 +426,7 @@ func unixCleanup(path string) error {
 }
 
 func TestUDSEcho(t *testing.T) {
-	r := newUDSEchoReactor(t)
+	r := newUDSEchoServer(t)
 	addr, err := r.Listen()
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -431,7 +448,7 @@ func TestUDSEcho(t *testing.T) {
 }
 
 func TestUDSEchoSequentialFrames(t *testing.T) {
-	r := newUDSEchoReactor(t)
+	r := newUDSEchoServer(t)
 	addr, err := r.Listen()
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -464,8 +481,8 @@ func TestMaxConnectionsAdmission(t *testing.T) {
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:0"
 	opt.Connection.MaxConnections = 2
-	r := reactor.New(opt, &openCountingHandler{
-		inner: connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	r := server.New(opt, &openCountingHandler{
+		inner: connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 			// Hold the connection open (echo back) so the cap stays saturated.
 			_ = c.WritePacket(p.CmdID, p.Payload)
 		}),
@@ -513,7 +530,7 @@ func TestMaxConnectionsAdmission(t *testing.T) {
 }
 
 type openCountingHandler struct {
-	inner connection.Handler
+	inner connection.EventHandler
 }
 
 func (h *openCountingHandler) OnOpen(c connection.Connection)        { h.inner.OnOpen(c) }
@@ -523,23 +540,24 @@ func (h *openCountingHandler) OnPacket(c connection.Connection, p packet.PacketV
 func (h *openCountingHandler) OnClose(c connection.Connection, err error) { h.inner.OnClose(c, err) }
 func (h *openCountingHandler) OnError(c connection.Connection, err error) { h.inner.OnError(c, err) }
 
-// TestTCPDialEcho starts an echo reactor, dials into it via Reactor.Dial, and
+// TestTCPDialEcho starts an echo server, dials into it via a Client, and
 // verifies the dialed connection echoes a frame round-trip.
 func TestTCPDialEcho(t *testing.T) {
-	r := newEchoReactor(t)
+	r := newEchoServer(t)
 	addr, err := r.Listen()
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
+	cli := newClient(t)
 	type result struct {
 		conn connection.Connection
 		err  error
 	}
 	got := make(chan result, 1)
-	dialHandler := connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	dialHandler := connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WritePacket(p.CmdID, p.Payload)
 	})
-	if err := r.Dial("tcp", addr.String(), dialHandler, 2*time.Second, func(c connection.Connection, err error) {
+	if err := cli.Dial("tcp", addr.String(), dialHandler, 2*time.Second, func(c connection.Connection, err error) {
 		got <- result{c, err}
 	}); err != nil {
 		t.Fatalf("Dial: %v", err)
@@ -555,13 +573,7 @@ func TestTCPDialEcho(t *testing.T) {
 	if err := res.conn.WritePacket(6001, []byte("dialping")); err != nil {
 		t.Fatalf("WritePacket: %v", err)
 	}
-	// Read the echo off the original listener side by dialing back? The
-	// echo reactor writes back to the dialer; verify via a peer socketpair is
-	// awkward here. Instead, dial a second connection that we control as a
-	// plain net.Conn to read the echo. Simpler: dial from a net.Conn and have
-	// the dialHandler echo to it, but Dial owns the fd. Use the dial handler's
-	// WritePacket path: write to the dialed conn and read the echo from a
-	// peer we open via net.Dial.
+	// echo server 写回给 dialer；用一个独立的 net.Conn peer 验证 echo 往返
 	peer, err := net.DialTimeout("tcp", addr.String(), 2*time.Second)
 	if err != nil {
 		t.Fatalf("peer Dial: %v", err)
@@ -580,11 +592,8 @@ func TestTCPDialEcho(t *testing.T) {
 // TestTCPDialRefused verifies that dialing a port with no listener delivers a
 // non-nil error to the callback.
 func TestTCPDialRefused(t *testing.T) {
-	r := newEchoReactor(t)
-	if _, err := r.Listen(); err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	// Pick a definitely-closed port by binding and closing.
+	cli := newClient(t)
+	// 绑定后立即关闭，得到一个确定无监听的端口
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -593,7 +602,7 @@ func TestTCPDialRefused(t *testing.T) {
 	_ = ln.Close()
 
 	got := make(chan error, 1)
-	if err := r.Dial("tcp", addr, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}), 2*time.Second, func(_ connection.Connection, err error) {
+	if err := cli.Dial("tcp", addr, connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}), 2*time.Second, func(_ connection.Connection, err error) {
 		got <- err
 	}); err != nil {
 		t.Fatalf("Dial submit: %v", err)
@@ -611,14 +620,10 @@ func TestTCPDialRefused(t *testing.T) {
 // TestTCPDialTimeout verifies that a dial to an unreachable address with a short
 // timeout delivers a timeout error.
 func TestTCPDialTimeout(t *testing.T) {
-	r := newEchoReactor(t)
-	if _, err := r.Listen(); err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
+	cli := newClient(t)
 	got := make(chan error, 1)
-	// 198.51.100.1 is a TEST-NET-2 address likely to be unroutable so connect
-	// hangs until the timeout fires.
-	if err := r.Dial("tcp", "198.51.100.1:80", connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}), 200*time.Millisecond, func(_ connection.Connection, err error) {
+	// 198.51.100.1 是 TEST-NET-2 不可路由地址，connect 挂起直到超时
+	if err := cli.Dial("tcp", "198.51.100.1:80", connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}), 200*time.Millisecond, func(_ connection.Connection, err error) {
 		got <- err
 	}); err != nil {
 		t.Fatalf("Dial submit: %v", err)
@@ -633,16 +638,17 @@ func TestTCPDialTimeout(t *testing.T) {
 	}
 }
 
-// TestUDSDial verifies dialing a UDS listener via Reactor.Dial.
+// TestUDSDial verifies dialing a UDS listener via a Client.
 func TestUDSDial(t *testing.T) {
-	r := newUDSEchoReactor(t)
+	r := newUDSEchoServer(t)
 	addr, err := r.Listen()
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
 	path := addr.(*net.UnixAddr).Name
+	cli := newClient(t)
 	got := make(chan connection.Connection, 1)
-	if err := r.Dial("uds", path, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	if err := cli.Dial("uds", path, connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WritePacket(p.CmdID, p.Payload)
 	}), 2*time.Second, func(c connection.Connection, err error) {
 		if err != nil {
@@ -673,8 +679,8 @@ func TestIdleTimeoutClosesIdle(t *testing.T) {
 	opt.Timer.Tick = 20 * time.Millisecond
 	opt.Connection.IdleTimeout = 100 * time.Millisecond
 	closed := make(chan struct{})
-	r := reactor.New(opt, &idleCloseHandler{
-		inner: connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	r := server.New(opt, &idleCloseHandler{
+		inner: connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 			_ = c.WritePacket(p.CmdID, p.Payload)
 		}),
 		onClose: func() { close(closed) },
@@ -704,7 +710,7 @@ func TestIdleTimeoutClosesIdle(t *testing.T) {
 }
 
 type idleCloseHandler struct {
-	inner    connection.Handler
+	inner    connection.EventHandler
 	onClose  func()
 }
 
@@ -726,7 +732,7 @@ func TestDrainCloseFlushesPending(t *testing.T) {
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:0"
 	opened := make(chan connection.Connection, 1)
-	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	r := server.New(opt, connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		// On the first packet, hold the handle so the test can DrainClose it.
 		select {
 		case opened <- c:
@@ -774,7 +780,7 @@ func TestBeforeShutdownDrains(t *testing.T) {
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:0"
 	opened := make(chan connection.Connection, 1)
-	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	r := server.New(opt, connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		select {
 		case opened <- c:
 		default:

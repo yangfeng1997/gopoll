@@ -1,6 +1,6 @@
 //go:build linux && amd64
 
-package reactor
+package server
 
 import (
 	"gopoll/network/connection"
@@ -19,7 +19,7 @@ import (
 	"gopoll/network/packet"
 )
 
-func testReactor(h connection.Handler) *Reactor {
+func testServer(h connection.EventHandler) *Server {
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = 1
 	opt.Listener.Network = "tcp"
@@ -27,11 +27,11 @@ func testReactor(h connection.Handler) *Reactor {
 	return New(opt, h)
 }
 
-func waitForAddress(t *testing.T, r *Reactor) net.Addr {
+func waitForAddress(t *testing.T, s *Server) net.Addr {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if addr := r.boundAddr(); addr != nil {
+		if addr := s.Addr(); addr != nil {
 			return addr
 		}
 		time.Sleep(time.Millisecond)
@@ -42,41 +42,41 @@ func waitForAddress(t *testing.T, r *Reactor) net.Addr {
 
 func TestShutdownWhileListenCreationBlockedRemainsShutdown(t *testing.T) {
 	gate := make(chan struct{})
-	r := testReactor(connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
-	r.setListenGate(gate)
+	s := testServer(connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
+	s.setListenGate(gate)
 
 	listenResult := make(chan error, 1)
 	go func() {
-		_, err := r.Listen()
+		_, err := s.Listen()
 		listenResult <- err
 	}()
 	time.Sleep(10 * time.Millisecond)
-	if err := r.Shutdown(); err != nil {
+	if err := s.Shutdown(); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	close(gate)
 	if err := <-listenResult; !errors.Is(err, neterr.ErrClosed) {
 		t.Fatalf("Listen error = %v, want ErrClosed", err)
 	}
-	if err := r.Wait(); err != nil {
+	if err := s.Wait(); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	if _, err := r.Listen(); !errors.Is(err, neterr.ErrInvalidOption) {
+	if _, err := s.Listen(); !errors.Is(err, neterr.ErrInvalidOption) {
 		t.Fatalf("Listen retry after Shutdown error = %v, want ErrInvalidOption", err)
 	}
 }
 
 func TestListenShutdownStartingClosesQueuedConnection(t *testing.T) {
 	gate := make(chan struct{})
-	r := testReactor(connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
-	r.setStartGate(gate)
+	s := testServer(connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
+	s.setStartGate(gate)
 
 	listenResult := make(chan error, 1)
 	go func() {
-		_, err := r.Listen()
+		_, err := s.Listen()
 		listenResult <- err
 	}()
-	addr := waitForAddress(t, r)
+	addr := waitForAddress(t, s)
 
 	client, err := net.DialTimeout("tcp", addr.String(), time.Second)
 	if err != nil {
@@ -84,17 +84,17 @@ func TestListenShutdownStartingClosesQueuedConnection(t *testing.T) {
 	}
 	defer client.Close()
 
-	if err := r.Shutdown(); err != nil {
+	if err := s.Shutdown(); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	close(gate)
 	if err := <-listenResult; !errors.Is(err, neterr.ErrClosed) {
 		t.Fatalf("Listen error = %v, want ErrClosed", err)
 	}
-	if err := r.Wait(); err != nil {
+	if err := s.Wait(); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	if got := r.ActiveConnections(); got != 0 {
+	if got := s.ActiveConnections(); got != 0 {
 		t.Fatalf("active connections after Wait = %d, want 0", got)
 	}
 	_ = client.SetReadDeadline(time.Now().Add(time.Second))
@@ -107,11 +107,11 @@ func TestListenShutdownStartingClosesQueuedConnection(t *testing.T) {
 
 func TestShutdownFromHandlerDoesNotSelfWait(t *testing.T) {
 	shutdownReturned := make(chan error, 1)
-	var r *Reactor
-	r = testReactor(connection.HandlerFunc(func(connection.Connection, packet.PacketView) {
-		shutdownReturned <- r.Shutdown()
+	var s *Server
+	s = testServer(connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {
+		shutdownReturned <- s.Shutdown()
 	}))
-	addr, err := r.Listen()
+	addr, err := s.Listen()
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -136,10 +136,10 @@ func TestShutdownFromHandlerDoesNotSelfWait(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Shutdown called by handler blocked")
 	}
-	if err := r.Wait(); err != nil {
+	if err := s.Wait(); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	if got := r.ActiveConnections(); got != 0 {
+	if got := s.ActiveConnections(); got != 0 {
 		t.Fatalf("active connections after Wait = %d, want 0", got)
 	}
 	_ = client.SetReadDeadline(time.Now().Add(time.Second))
@@ -150,10 +150,10 @@ func TestShutdownFromHandlerDoesNotSelfWait(t *testing.T) {
 	}
 }
 
-func TestFatalLoopErrorTriggersAsyncReactorShutdown(t *testing.T) {
-	r := testReactor(connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
+func TestFatalLoopErrorTriggersAsyncServerShutdown(t *testing.T) {
+	s := testServer(connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
 	fatalTask := make(chan struct{})
-	r.setGroup(func(opt option.NetworkOption) *eventloop.EventLoopGroup {
+	s.setGroup(func(opt option.NetworkOption) *eventloop.EventLoopGroup {
 		g := eventloop.NewGroup(opt)
 		go func() {
 			<-fatalTask
@@ -161,16 +161,16 @@ func TestFatalLoopErrorTriggersAsyncReactorShutdown(t *testing.T) {
 		}()
 		return g
 	})
-	if _, err := r.Listen(); err != nil {
+	if _, err := s.Listen(); err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
 	close(fatalTask)
 	waitDone := make(chan error, 1)
-	go func() { waitDone <- r.Wait() }()
+	go func() { waitDone <- s.Wait() }()
 	select {
 	case err := <-waitDone:
 		if err == nil {
-			t.Fatal("Reactor.Wait error = nil after fatal loop failure")
+			t.Fatal("Server.Wait error = nil after fatal loop failure")
 		}
 	case <-time.After(time.Second):
 		t.Fatal("fatal hook did not complete asynchronous Shutdown and Wait")
@@ -178,21 +178,21 @@ func TestFatalLoopErrorTriggersAsyncReactorShutdown(t *testing.T) {
 }
 
 func TestAcceptorPermanentFailureTriggersShutdownAndWaitError(t *testing.T) {
-	r := testReactor(connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
-	r.setAcceptor(func(fd int, onAccept acceptor.OnAccept, opt option.ListenerOption, onFatal acceptor.OnFatal) *acceptor.Acceptor {
+	s := testServer(connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
+	s.setAcceptor(func(fd int, onAccept acceptor.OnAccept, opt option.ListenerOption, onFatal acceptor.OnFatal) *acceptor.Acceptor {
 		return acceptor.NewWithDeps(fd, onAccept, onFatal, opt, acceptor.Deps{
 			Accept: func(int, int) (int, unix.Sockaddr, error) { return -1, nil, unix.EBADF },
 		})
 	})
-	if _, err := r.Listen(); err != nil {
+	if _, err := s.Listen(); err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
-	client, err := net.DialTimeout("tcp", r.boundAddr().String(), time.Second)
+	client, err := net.DialTimeout("tcp", s.Addr().String(), time.Second)
 	if err == nil {
 		_ = client.Close()
 	}
 	waitDone := make(chan error, 1)
-	go func() { waitDone <- r.Wait() }()
+	go func() { waitDone <- s.Wait() }()
 	select {
 	case err := <-waitDone:
 		if err == nil || (!errors.Is(err, unix.EBADF) && !errors.Is(err, unix.EINVAL)) {
@@ -206,29 +206,29 @@ func TestAcceptorPermanentFailureTriggersShutdownAndWaitError(t *testing.T) {
 func TestListenFailureCanRetry(t *testing.T) {
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.Listener.Network = "invalid"
-	r := New(opt, connection.HandlerFunc(func(connection.Connection, packet.PacketView) {}))
-	if _, err := r.Listen(); !errors.Is(err, neterr.ErrInvalidOption) {
+	s := New(opt, connection.EventHandlerFunc(func(connection.Connection, packet.PacketView) {}))
+	if _, err := s.Listen(); !errors.Is(err, neterr.ErrInvalidOption) {
 		t.Fatalf("first Listen error = %v, want ErrInvalidOption", err)
 	}
-	if _, err := r.Listen(); !errors.Is(err, neterr.ErrInvalidOption) {
+	if _, err := s.Listen(); !errors.Is(err, neterr.ErrInvalidOption) {
 		t.Fatalf("retry Listen error = %v, want ErrInvalidOption", err)
 	}
-	if err := r.Shutdown(); err != nil {
+	if err := s.Shutdown(); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
-	if err := r.Wait(); err != nil {
+	if err := s.Wait(); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
 }
 
-// Test-only seams that install deterministic gates/hooks on the reactor. These
+// Test-only seams that install deterministic gates/hooks on the server. These
 // are unexported so they do not appear in the public API surface (the api
 // contract test forbids exported ForTest symbols).
-func (r *Reactor) setListenGate(gate <-chan struct{}) { r.listenGateForTest = gate }
-func (r *Reactor) setStartGate(gate <-chan struct{})  { r.startGateForTest = gate }
-func (r *Reactor) setGroup(fn func(option.NetworkOption) *eventloop.EventLoopGroup) {
-	r.groupForTest = fn
+func (s *Server) setListenGate(gate <-chan struct{}) { s.listenGateForTest = gate }
+func (s *Server) setStartGate(gate <-chan struct{})  { s.startGateForTest = gate }
+func (s *Server) setGroup(fn func(option.NetworkOption) *eventloop.EventLoopGroup) {
+	s.groupForTest = fn
 }
-func (r *Reactor) setAcceptor(fn func(int, acceptor.OnAccept, option.ListenerOption, acceptor.OnFatal) *acceptor.Acceptor) {
-	r.acceptorForTest = fn
+func (s *Server) setAcceptor(fn func(int, acceptor.OnAccept, option.ListenerOption, acceptor.OnFatal) *acceptor.Acceptor) {
+	s.acceptorForTest = fn
 }

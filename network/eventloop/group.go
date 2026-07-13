@@ -108,20 +108,6 @@ func (g *EventLoopGroup) Submit(loopID int, fn func()) error {
 	return g.loops[loopID].Submit(fn)
 }
 
-// SubmitConn 实现 connection.ConnRouter，将连接命令路由到其所属 loop，
-// 如果 generation 已过期则静默丢弃。底层的 loop.SubmitCmd 路径使用
-// 池化的 connCommand 对象避免每次调用的闭包分配
-func (g *EventLoopGroup) SubmitConn(loopID uint64, id connection.ID, generation connection.Generation, task func(*connection.Conn)) error {
-	idx := int(loopID)
-	if idx < 0 || idx >= len(g.loops) {
-		return neterr.ErrInvalidOption
-	}
-	loop := g.loops[idx]
-	cmd := connCmdPool.Get().(*connCommand)
-	*cmd = connCommand{loop: loop, id: id, gen: generation, task: task}
-	return loop.SubmitCmd(cmd)
-}
-
 func (g *EventLoopGroup) SetFatalHook(fn func(error)) {
 	g.mu.Lock()
 	g.onFatal = fn
@@ -163,7 +149,6 @@ func (g *EventLoopGroup) Start() error {
 		close(startDone)
 		g.startDone = nil
 		g.mu.Unlock()
-		connection.SetRouter(g.SubmitConn)
 		return nil
 	}
 	g.mu.Unlock()

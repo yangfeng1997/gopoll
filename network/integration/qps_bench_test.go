@@ -14,7 +14,7 @@ import (
 
 	"gopoll/network/option"
 	"gopoll/network/packet"
-	"gopoll/network/reactor"
+	"gopoll/network/server"
 )
 
 // benchQPS 的 network 是本库网络类型，仅支持 "tcp"/"uds"
@@ -24,7 +24,7 @@ func benchQPS(t testing.TB, network, addr string, loops, conns int, dur time.Dur
 	opt.EventLoop.NumEventLoop = loops
 	opt.Listener.Network = network
 	opt.Listener.Address = addr
-	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	r := server.New(opt, connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WriteDirect(p.CmdID, p.Payload)
 	}))
 	listenAddr, err := r.Listen()

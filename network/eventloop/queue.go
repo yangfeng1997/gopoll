@@ -27,6 +27,14 @@ type Runnable interface {
 // Drain 提取最多 max 个任务，释放锁，然后在锁外运行任务。必须在
 // 不持有锁的情况下运行任务，因为任务本身可能 Submit 新工作，
 // 否则会导致死锁
+//
+// ⚠ 跨 ring 无 FIFO：ring（Push/func）和 cmdRing（PushCmd/池化 Runnable）
+// 是两条独立环形缓冲区，Drain 在两者间的排空顺序未定义。因此不要用
+// Submit(func) 作为 PushCmd 任务（如 conn.Close / conn.WritePacket，它们经
+// SubmitConnTask 走 cmdRing）的执行屏障——func 屏障可能先于 cmd 任务排空。
+// 要同步一个 off-loop 连接命令的完成，用回调信号（OnClose / onConnect 等），
+// 而非另一条 ring 上的 func 任务。同一 ring 内（两条 func 之间，或两条
+// cmd 之间）才保证 FIFO。
 type TaskQueue struct {
 	mu   sync.Mutex
 	ring []Task

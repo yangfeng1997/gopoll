@@ -17,7 +17,7 @@ import (
 
 	"gopoll/network/option"
 	"gopoll/network/packet"
-	"gopoll/network/reactor"
+	"gopoll/network/server"
 )
 
 // runMuduoServer starts the muduo pingpong server on the given port and
@@ -60,14 +60,14 @@ func benchMuduoQPS(t testing.TB, port, threads, conns int, dur time.Duration) fl
 	return benchClientQPS(t, port, conns, dur, nil)
 }
 
-// benchGopollQPS starts a gopoll echo reactor (WriteDirect) and runs the
+// benchGopollQPS starts a gopoll echo server (WriteDirect) and runs the
 // same client-side benchmark.
 func benchGopollQPS(t testing.TB, loops, conns int, dur time.Duration) float64 {
 	opt := option.DefaultNetworkOption().Normalize()
 	opt.EventLoop.NumEventLoop = loops
 	opt.Listener.Network = "tcp"
 	opt.Listener.Address = "127.0.0.1:0"
-	r := reactor.New(opt, connection.HandlerFunc(func(c connection.Connection, p packet.PacketView) {
+	r := server.New(opt, connection.EventHandlerFunc(func(c connection.Connection, p packet.PacketView) {
 		_ = c.WriteDirect(p.CmdID, p.Payload)
 	}))
 	addr, err := r.Listen()

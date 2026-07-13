@@ -46,12 +46,10 @@ type EventLoop struct {
 	stopRequested atomic.Bool
 	exiting       atomic.Bool
 	nextID        uint64
-	connections   map[int]connection.Connection
 	owners        map[int]*connection.Conn
 	conns         map[connection.ID]*connection.Conn
 	connects      map[int]*connectContext
 	attachments   map[int]*poller.Attachment
-	handlers      map[int]connection.Handler
 	fds           map[int]*fdGuard
 	readBuf       []byte
 	// load 是此 loop 所有连接的待发送字节总和，在连接入队/排空写入时
@@ -67,12 +65,12 @@ func New(id int, opt option.NetworkOption) *EventLoop {
 	opt = opt.Normalize()
 	return &EventLoop{
 		id: id, opt: opt, tasks: NewTaskQueue(), wheel: timer.NewTimer(opt.Timer.WheelSize),
-		done: make(chan struct{}), connections: make(map[int]connection.Connection),
-		owners: make(map[int]*connection.Conn), conns: make(map[connection.ID]*connection.Conn),
+		done:        make(chan struct{}),
+		owners:      make(map[int]*connection.Conn), conns: make(map[connection.ID]*connection.Conn),
 		connects:    make(map[int]*connectContext),
-		attachments: make(map[int]*poller.Attachment), handlers: make(map[int]connection.Handler),
-		fds:     make(map[int]*fdGuard),
-		readBuf: make([]byte, opt.Buffer.ReadBufferSize),
+		attachments: make(map[int]*poller.Attachment),
+		fds:         make(map[int]*fdGuard),
+		readBuf:     make([]byte, opt.Buffer.ReadBufferSize),
 		waitPoller: func(p *poller.Poller, max, timeoutMS int) ([]poller.Event, error) {
 			return p.WaitTimeout(max, timeoutMS)
 		},
@@ -116,6 +114,16 @@ func (l *EventLoop) SubmitCmd(r Runnable) error {
 		return l.poller.Wakeup()
 	}
 	return nil
+}
+
+// submitConnTask 将一条连接命令以池化、零闭包分配的方式提交到本 loop。
+// Run 时 connCommand.Run 通过 lookupLocal(id, gen) 校验身份后执行 task，
+// generation 不匹配（fd/slot 已复用或连接已关闭）则静默丢弃。
+// 它实现 connection.ConnRouter 的 conn 专用提交语义，经 Callbacks 注入 Conn
+func (l *EventLoop) submitConnTask(id connection.ID, gen connection.Generation, task func(*connection.Conn)) error {
+	cmd := connCmdPool.Get().(*connCommand)
+	*cmd = connCommand{loop: l, id: id, gen: gen, task: task}
+	return l.SubmitCmd(cmd)
 }
 
 // start 在将 loop 发布为运行中之前初始化 poller
@@ -284,7 +292,7 @@ func (r *registration) cancel() bool {
 
 // RegisterAccepted 同步地将 fd 所有权转移给此 loop。任何错误都会关闭 fd，
 // 因此调用方在调用此方法后不得再关闭它
-func (l *EventLoop) RegisterAccepted(fd int, h connection.Handler) error {
+func (l *EventLoop) RegisterAccepted(fd int, h connection.EventHandler) error {
 	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
 		r.run(func(handle *fdGuard) error {
@@ -320,11 +328,11 @@ func (l *EventLoop) RegisterAccepted(fd int, h connection.Handler) error {
 	}
 }
 
-func (l *EventLoop) registerAccepted(handle *fdGuard, h connection.Handler) error {
+func (l *EventLoop) registerAccepted(handle *fdGuard, h connection.EventHandler) error {
 	return l.registerEstablished(handle, connection.RoleAccepted, h)
 }
 
-func (l *EventLoop) registerEstablished(handle *fdGuard, role connection.Role, h connection.Handler) error {
+func (l *EventLoop) registerEstablished(handle *fdGuard, role connection.Role, h connection.EventHandler) error {
 	fd := handle.fd
 	if l.stopRequested.Load() {
 		_ = handle.Close()
@@ -338,7 +346,7 @@ func (l *EventLoop) registerEstablished(handle *fdGuard, role connection.Role, h
 	id := connection.ID(l.nextID)
 	gen := connection.Generation(l.nextID)
 	ops := connection.Callbacks{
-		Submit:         l.Submit,
+		SubmitConnTask: l.submitConnTask,
 		EnableWrite:    l.enableWrite,
 		DisableWrite:   l.disableWrite,
 		ResumeRead:     l.enableRead,
@@ -347,22 +355,19 @@ func (l *EventLoop) registerEstablished(handle *fdGuard, role connection.Role, h
 		ScheduleTimer:  l.scheduleTimer,
 		Close:          l.closeConnection,
 	}
-	owner := connection.New(fd, uint64(l.id), id, gen, role, ops,
+	owner := connection.New(fd, id, gen, role, h, ops,
 		l.opt.Codec.Factory(l.opt.Buffer), l.opt)
 	att := &poller.Attachment{FD: fd, UserData: owner}
 	if err := l.poller.AddRead(att, l.opt.Poller.EdgeTriggered); err != nil {
 		_ = handle.Close()
 		return err
 	}
-	owner.Publish()
-	l.connections[fd] = owner
 	l.owners[fd] = owner
 	l.conns[id] = owner
 	l.attachments[fd] = att
-	l.handlers[fd] = h
 	l.fds[fd] = handle
 	owner.StartTimers(l.wheel.NowTick, l.wheel.After)
-	h.OnOpen(owner)
+	owner.Handler().OnOpen(owner)
 	return nil
 }
 
@@ -393,14 +398,9 @@ func (l *EventLoop) handleConnIO(ev poller.Event, owner *connection.Conn) {
 	if owner == nil || owner.IsClosed() {
 		return
 	}
-	h, ok := l.handlers[ev.FD]
-	if !ok {
-		_ = l.closeConnection(owner, nil)
-		return
-	}
 	if ev.Readable {
 		connection.SetActiveConn(owner)
-		more, err := owner.ReadAndDispatch(h, l.readBuf, l.opt.Connection.ReadBudget, l.opt.Connection.MaxPacketsPerRead, l.opt.Poller.EdgeTriggered)
+		more, err := owner.ReadAndDispatch(l.readBuf, l.opt.Connection.ReadBudget, l.opt.Connection.MaxPacketsPerRead, l.opt.Poller.EdgeTriggered)
 		connection.ClearActiveConn()
 		if err != nil {
 			_ = l.closeConnection(owner, err)
@@ -430,7 +430,7 @@ func (l *EventLoop) handleConnIO(ev poller.Event, owner *connection.Conn) {
 type connectContext struct {
 	fd       int
 	handle   *fdGuard
-	h        connection.Handler
+	h        connection.EventHandler
 	timer    *timer.Entry
 	onResult func(connection.Connection, error)
 	settled  bool
@@ -440,7 +440,7 @@ type connectContext struct {
 // 被设置即返回 nil，如果 loop 正在关闭则返回错误。实际的连接结果通过
 // onResult(handle, nil)（成功）或 onResult(nil, err)（失败/超时）
 // 异步传递。timeoutTicks 以 TimingWheel tick 为单位（0 表示单个 tick）
-func (l *EventLoop) RegisterConnecting(fd int, h connection.Handler, timeoutTicks uint64, onResult func(connection.Connection, error)) error {
+func (l *EventLoop) RegisterConnecting(fd int, h connection.EventHandler, timeoutTicks uint64, onResult func(connection.Connection, error)) error {
 	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
 		r.run(func(handle *fdGuard) error {
@@ -474,7 +474,7 @@ func (l *EventLoop) RegisterConnecting(fd int, h connection.Handler, timeoutTick
 	}
 }
 
-func (l *EventLoop) registerConnecting(handle *fdGuard, h connection.Handler, timeoutTicks uint64, onResult func(connection.Connection, error)) error {
+func (l *EventLoop) registerConnecting(handle *fdGuard, h connection.EventHandler, timeoutTicks uint64, onResult func(connection.Connection, error)) error {
 	fd := handle.fd
 	if l.stopRequested.Load() {
 		_ = handle.Close()
@@ -507,7 +507,7 @@ func (l *EventLoop) registerConnecting(handle *fdGuard, h connection.Handler, ti
 // 注册为 RoleDialed 角色的已建立连接，然后通过 onResult 传递其外观。
 // 它是同步的：一旦连接注册完成（且 onResult 已在所属 loop 上被调用）
 // 即返回 nil
-func (l *EventLoop) RegisterDialed(fd int, h connection.Handler, onResult func(connection.Connection, error)) error {
+func (l *EventLoop) RegisterDialed(fd int, h connection.EventHandler, onResult func(connection.Connection, error)) error {
 	r := &registration{result: make(chan error, 1), handle: &fdGuard{fd: fd}}
 	if err := l.Submit(func() {
 		r.run(func(handle *fdGuard) error {
@@ -703,8 +703,7 @@ func (l *EventLoop) continueRead(owner *connection.Conn) error {
 			return
 		}
 		connection.SetActiveConn(owner)
-		h := l.handlers[owner.FD()]
-		more, err := owner.ReadAndDispatch(h, l.readBuf, l.opt.Connection.ReadBudget, l.opt.Connection.MaxPacketsPerRead, l.opt.Poller.EdgeTriggered)
+		more, err := owner.ReadAndDispatch(l.readBuf, l.opt.Connection.ReadBudget, l.opt.Connection.MaxPacketsPerRead, l.opt.Poller.EdgeTriggered)
 		connection.ClearActiveConn()
 		if err != nil {
 			_ = l.closeConnection(owner, err)
@@ -747,12 +746,10 @@ func (l *EventLoop) closeConnection(owner *connection.Conn, cause error) error {
 	}
 	owner.CloseDirect()
 	handle := l.fds[fd]
-	h := l.handlers[fd]
-	delete(l.connections, fd)
+	h := owner.Handler()
 	delete(l.owners, fd)
 	delete(l.conns, owner.ID())
 	delete(l.attachments, fd)
-	delete(l.handlers, fd)
 	delete(l.fds, fd)
 	var err error
 	if l.poller != nil {
@@ -781,11 +778,9 @@ func (l *EventLoop) cleanup() {
 		_, _ = owner.Flush(l.opt.Connection.WriteBudget)
 		_ = l.closeConnection(owner, neterr.ErrClosed)
 		// 防御性删除确保在任何 owner 状态不一致时仍能推进
-		delete(l.connections, fd)
 		delete(l.owners, fd)
 		delete(l.conns, owner.ID())
 		delete(l.attachments, fd)
-		delete(l.handlers, fd)
 		delete(l.fds, fd)
 	}
 	// 拆除所有正在进行中的连接
@@ -802,11 +797,10 @@ func (l *EventLoop) cleanup() {
 			ctx.onResult(nil, neterr.ErrClosed)
 		}
 	}
-	for fd := range l.connections {
+	// 兜底：处理任何残留 fd（owner 已不在但 attachment/fd 仍在的孤儿条目）
+	for fd := range l.fds {
 		handle := l.fds[fd]
-		delete(l.connections, fd)
 		delete(l.attachments, fd)
-		delete(l.handlers, fd)
 		delete(l.fds, fd)
 		if l.poller != nil {
 			_ = l.poller.Delete(fd)
@@ -827,7 +821,7 @@ func (l *EventLoop) cleanup() {
 
 func (l *EventLoop) ConnectionCount() int {
 	result := make(chan int, 1)
-	if err := l.Submit(func() { result <- len(l.connections) }); err != nil {
+	if err := l.Submit(func() { result <- len(l.owners) }); err != nil {
 		return 0
 	}
 	return <-result
