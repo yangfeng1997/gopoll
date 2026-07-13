@@ -399,9 +399,7 @@ func (l *EventLoop) handleConnIO(ev poller.Event, owner *connection.Conn) {
 		return
 	}
 	if ev.Readable {
-		connection.SetActiveConn(owner)
 		more, err := owner.ReadAndDispatch(l.readBuf, l.opt.Connection.ReadBudget, l.opt.Connection.MaxPacketsPerRead, l.opt.Poller.EdgeTriggered)
-		connection.ClearActiveConn()
 		if err != nil {
 			_ = l.closeConnection(owner, err)
 			return
@@ -702,9 +700,7 @@ func (l *EventLoop) continueRead(owner *connection.Conn) error {
 		if owner == nil || owner.IsClosed() || l.owners[owner.FD()] != owner {
 			return
 		}
-		connection.SetActiveConn(owner)
 		more, err := owner.ReadAndDispatch(l.readBuf, l.opt.Connection.ReadBudget, l.opt.Connection.MaxPacketsPerRead, l.opt.Poller.EdgeTriggered)
-		connection.ClearActiveConn()
 		if err != nil {
 			_ = l.closeConnection(owner, err)
 			return

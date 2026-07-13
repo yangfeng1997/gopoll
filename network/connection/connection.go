@@ -180,22 +180,15 @@ func (s *Conn) WritePacket(cmd packet.CmdID, payload []byte) error {
 	})
 }
 
-// WriteDirect 在 OnPacket 分派期间内联写入：若调用方就是当前正分派的连接
-// （经进程级 activeConn 判定），直接 WritePacketDirect，零提交零拷贝；
-// 否则（在 loop 上但写的是别的连接）回退 WritePacket 异步提交。
+// WriteDirect 是 in-loop 契约直写（gnet 模型）：直接调 WritePacketDirect——
+// outbound 空→inline writeNonblocking；非空/EAGAIN→append+arm EPOLLOUT，
+// Flush 用 writev 排空。无 activeConn、无运行时检测、无回退。
 //
-// ⚠ 仅 in-loop：activeConn 是进程级 atomic.Pointer，由所属 loop 在
-// OnPacket 分派前后 Set/Clear。WriteDirect 必须从所属 loop 的 OnPacket
-// handler 调用；off-loop 写请用 WritePacket（异步、拷贝、线程安全）。
-// 经实测，全局 atomic.Load（x86 单条 MOV、地址固定、L1 常驻）比 per-loop
-// 指针的依赖性双解引用更快且方差更小，故 activeConn 保持进程级
+// ⚠ 纯契约 API：调用方必须保证当前在所属 owning loop 的 goroutine 上
+// （OnPacket 分派、同 loop 定时器回调）。off-loop 误调会竞争 Conn 状态
+// （UB）——跨 goroutine 写请用 WritePacket
 func (s *Conn) WriteDirect(cmd packet.CmdID, payload []byte) error {
-	if owner := activeConn.Load(); owner != nil &&
-		owner.ID() == s.id &&
-		owner.Generation() == s.generation {
-		return owner.WritePacketDirect(cmd, payload)
-	}
-	return s.WritePacket(cmd, payload)
+	return s.WritePacketDirect(cmd, payload)
 }
 
 func (s *Conn) Close() error {
