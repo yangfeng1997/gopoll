@@ -165,3 +165,29 @@ func BenchmarkGopoll_TCP_8L_1024C(b *testing.B) {
 	qps := benchGopollQPS(b, 8, 1024, 2*time.Second)
 	fmt.Printf("gopoll tcp  loops=8  conns=1024 dur=2s  qps=%9.0f  qps_per_conn=%6.0f\n", qps, qps/1024)
 }
+
+func BenchmarkMuduo_TCP_8L_4096C(b *testing.B) {
+	qps := benchMuduoQPS(b, 33325, 8, 4096, 2*time.Second)
+	fmt.Printf("muduo  tcp  loops=8  conns=4096 dur=2s  qps=%9.0f  qps_per_conn=%6.0f\n", qps, qps/4096)
+}
+func BenchmarkMuduo_TCP_16L_1024C(b *testing.B) {
+	qps := benchMuduoQPS(b, 33326, 16, 1024, 2*time.Second)
+	fmt.Printf("muduo  tcp  loops=16 conns=1024 dur=2s  qps=%9.0f  qps_per_conn=%6.0f\n", qps, qps/1024)
+}
+func BenchmarkMuduo_TCP_16L_4096C(b *testing.B) {
+	qps := benchMuduoQPS(b, 33327, 16, 4096, 2*time.Second)
+	fmt.Printf("muduo  tcp  loops=16 conns=4096 dur=2s  qps=%9.0f  qps_per_conn=%6.0f\n", qps, qps/4096)
+}
+
+func BenchmarkGopoll_TCP_8L_4096C(b *testing.B) {
+	qps := benchGopollQPS(b, 8, 4096, 2*time.Second)
+	fmt.Printf("gopoll tcp  loops=8  conns=4096 dur=2s  qps=%9.0f  qps_per_conn=%6.0f\n", qps, qps/4096)
+}
+func BenchmarkGopoll_TCP_16L_1024C(b *testing.B) {
+	qps := benchGopollQPS(b, 16, 1024, 2*time.Second)
+	fmt.Printf("gopoll tcp  loops=16 conns=1024 dur=2s  qps=%9.0f  qps_per_conn=%6.0f\n", qps, qps/1024)
+}
+func BenchmarkGopoll_TCP_16L_4096C(b *testing.B) {
+	qps := benchGopollQPS(b, 16, 4096, 2*time.Second)
+	fmt.Printf("gopoll tcp  loops=16 conns=4096 dur=2s  qps=%9.0f  qps_per_conn=%6.0f\n", qps, qps/4096)
+}
