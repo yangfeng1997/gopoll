@@ -2,59 +2,76 @@ package network
 
 import (
 	"context"
-	"sync/atomic"
+
+	gnet "github.com/panjf2000/gnet/v2"
 )
 
-// Client 是业务侧客户端句柄，与 Server 完全独立、互不依赖，可单独连接
-// 任意（协议兼容的）远端服务端。具体后端由构造 NewClient 时传入的
-// ClientAdapterFactory 决定（如 gnetadapter.NewClientFactory）。
-type Client interface {
-	// Start 启动客户端事件循环，须在 Dial 前调用一次。
-	Start(ctx context.Context) error
-	// Dial 拨号连接远端地址，成功后返回可用于收发的 Conn。
-	Dial(ctx context.Context, network, address string) (Conn, error)
-	// Close 停止客户端事件循环，关闭其下所有连接。
-	Close() error
+// dialSignal 是 Client.Dial 与 OnOpen 之间传递握手结果的一次性通道。
+// Client.Dial 把 *dialSignal 作为 gnet.Conn 的初始 Context 传入（经
+// DialContext 的 ctx 参数），OnOpen 识别到后把 *Conn 或 err 投递回来
+type dialSignal struct {
+	result chan dialResult
 }
 
-// client 是 Client 的核心实现，结构与 server 对称：持有配置与 Handler，
-// 实现 Delegate，实际拨号/事件循环委托给内部 ClientAdapter。
-type client struct {
-	cfg     ClientConfig
-	handler Handler
-	adapter ClientAdapter
-	nextID  atomic.Uint64
+type dialResult struct {
+	conn *Conn
+	err  error
 }
 
-var _ Delegate = (*client)(nil)
+// Client 是业务侧客户端句柄，与 Server 完全独立。可单独拨号连接任意
+// （协议兼容的）远端。底层用 gnet.Client（独立事件循环）
+type Client struct {
+	*handlerCore
+	numEventLoop int
+	cli          *gnet.Client
+}
 
-// NewClient 依据 cfg、业务 h 与后端工厂 af 构造一个 Client。
-func NewClient(cfg ClientConfig, h Handler, af ClientAdapterFactory) (Client, error) {
-	if h == nil {
-		return nil, ErrInvalidOption
+// NewClient 构造一个 gnet 后端的 Client。
+//   - codec: 帧编解码器
+//   - numEventLoop: 事件循环数，0 = gnet 默认
+//   - h: 事件处理器（OnPacket 必需，OnOpen/OnClose 可选 nil = no-op）
+func NewClient(codec Codec, numEventLoop int, h Handler) (*Client, error) {
+	core := &handlerCore{
+		codec:   codec,
+		handler: h,
 	}
-	if af == nil {
-		return nil, ErrInvalidOption
+	gopts := []gnet.Option{gnet.WithTicker(true)}
+	if numEventLoop > 0 {
+		gopts = append(gopts, gnet.WithNumEventLoop(numEventLoop))
 	}
-	c := &client{cfg: cfg.normalize(), handler: h}
-	a, err := af(c.cfg, c)
+	cli, err := gnet.NewClient(core, gopts...)
 	if err != nil {
 		return nil, err
 	}
-	c.adapter = a
-	return c, nil
+	return &Client{handlerCore: core, numEventLoop: numEventLoop, cli: cli}, nil
 }
 
-func (c *client) Codec() Codec     { return c.cfg.Codec }
-func (c *client) Handler() Handler { return c.handler }
-func (c *client) NewConn(io ConnIO) Conn {
-	id := c.nextID.Add(1)
-	return newSession(id, io, c.cfg.Codec, c.handler)
+// Start 启动客户端事件循环，须在 Dial 前调用
+func (c *Client) Start(ctx context.Context) error {
+	return c.cli.Start()
 }
 
-func (c *client) Start(ctx context.Context) error { return c.adapter.Start(ctx) }
-func (c *client) Close() error                    { return c.adapter.Stop(context.Background()) }
+// Dial 拨号连接远端。同步阻塞至连接建立（或失败/ctx 取消）。
+// 成功后返回 *Conn，可用于 WriteDirect（in-loop）/Send（off-loop）
+func (c *Client) Dial(ctx context.Context, network, address string) (*Conn, error) {
+	sig := &dialSignal{result: make(chan dialResult, 1)}
+	gc, err := c.cli.DialContext(network, address, sig)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case r := <-sig.result:
+		if r.err != nil {
+			return nil, r.err
+		}
+		return r.conn, nil
+	case <-ctx.Done():
+		_ = gc.Close()
+		return nil, ctx.Err()
+	}
+}
 
-func (c *client) Dial(ctx context.Context, network, address string) (Conn, error) {
-	return c.adapter.Dial(ctx, network, address)
+// Close 停止客户端事件循环，关闭其下所有连接
+func (c *Client) Close() error {
+	return c.cli.Stop()
 }

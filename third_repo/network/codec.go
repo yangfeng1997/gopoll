@@ -5,52 +5,31 @@ import (
 	"fmt"
 )
 
-// Reader 是连接的入站字节源，由 adapter 实现并注入。
-// 仅在连接所属的事件循环 goroutine 上调用；Peek 返回的切片是指向底层
-// 缓冲区的视图，只在下一次 Peek/Skip 调用之前有效，不得跨调用持有。
-type Reader interface {
-	// Peek 不消费数据地返回接下来的 n 个字节；不足 n 字节时返回 ErrNeedMore。
-	Peek(n int) ([]byte, error)
-	// Skip 消费接下来的 n 个字节。
-	Skip(n int) error
-	// Len 返回当前缓冲区中可读的字节数。
-	Len() int
-}
-
-// Writer 是连接的出站字节汇，由 adapter 实现并注入。
-// 仅在连接所属的事件循环 goroutine上调用。
-type Writer interface {
-	// Write 将 p 写入出站缓冲区（可能被底层库合并/延迟发送）。
-	Write(p []byte) (int, error)
-	// Flush 尽力将出站缓冲区中的数据发送到 socket。
-	Flush() error
-}
-
-// Codec 负责单个连接上字节流与业务帧之间的编解码，是网络库唯一可插拔的
-// 协议层扩展点。默认实现为 LengthFieldCodec；业务可自定义协议（如 WebSocket
-// 分帧、自定义包头）时实现本接口并通过 ServerConfig/ClientConfig.Codec 注入。
+// Codec 负责字节流与业务帧之间的编解码，是网络库唯一可插拔的协议扩展点。
+// 默认实现为 LengthFieldCodec；业务可自定义协议（如 WebSocket 分帧、
+// 自定义包头）时实现本接口。
 type Codec interface {
-	// Decode 尝试从 r 中解码出恰好一个完整帧的 payload。
-	// 数据不足以构成一帧时，返回一个满足 errors.Is(err, ErrNeedMore) 的错误，
-	// 此时 r 不应被消费（或已回退到调用前的状态）。
-	// 返回的 payload 是指向 r 底层缓冲区的视图，仅在本次 Dispatch 循环的
-	// 当次回调内有效，业务/上层不得越过 OnPacket 调用持有该切片。
-	Decode(r Reader) (payload []byte, err error)
+	// Decode 从 buf 解一帧。返回 payload（指向 buf 的视图，仅本次回调内
+	// 有效）+ consumed（消费的字节数，调用方据此推进游标）。
+	// 数据不足以构成完整帧时返回 ErrNeedMore。
+	Decode(buf []byte) (payload []byte, consumed int, err error)
 
-	// Encode 将 payload 编码为一个完整帧并写入 w。
-	Encode(w Writer, payload []byte) error
+	// Encode 把 payload 编码为一帧，append 到 scratch。
+	// scratch 是 per-conn 复用缓冲（in-loop WriteDirect）或 per-call buf
+	// （off-loop Send）。append 一次拼好整帧，调用方单次 Write 写出——
+	// 避免分 2 次 Write 触发底层写兴趣抖动（2-Write footgun）。
+	Encode(scratch *[]byte, payload []byte) error
 }
 
-// LengthFieldCodec 是默认协议：4 字节大端长度前缀（不含前缀自身长度） + payload。
-// MaxFrame 限制单帧 payload 的最大字节数，超过时 Decode 返回 ErrFrameTooLarge，
-// adapter 据此关闭连接。MaxFrame<=0 时视为无限制。
+// LengthFieldCodec 是默认协议：4 字节大端长度前缀（不含前缀自身） + payload。
+// MaxFrame 限制单帧 payload 最大字节数，超过返回 ErrFrameTooLarge。
 type LengthFieldCodec struct {
 	MaxFrame int
 }
 
 const lengthFieldSize = 4
 
-// NewLengthFieldCodec 创建一个长度前缀 Codec，maxFrame<=0 表示不限制单帧大小。
+// NewLengthFieldCodec 创建长度前缀 Codec，maxFrame<=0 不限制。
 func NewLengthFieldCodec(maxFrame int) *LengthFieldCodec {
 	return &LengthFieldCodec{MaxFrame: maxFrame}
 }
@@ -61,39 +40,29 @@ func DefaultCodec() Codec {
 }
 
 // Decode 实现 Codec。
-func (c *LengthFieldCodec) Decode(r Reader) ([]byte, error) {
-	header, err := r.Peek(lengthFieldSize)
-	if err != nil {
-		return nil, err
+func (c *LengthFieldCodec) Decode(buf []byte) ([]byte, int, error) {
+	if len(buf) < lengthFieldSize {
+		return nil, 0, ErrNeedMore
 	}
-	n := int(binary.BigEndian.Uint32(header))
+	n := int(binary.BigEndian.Uint32(buf[:lengthFieldSize]))
 	if c.MaxFrame > 0 && n > c.MaxFrame {
-		return nil, fmt.Errorf("%w: frame size %d exceeds max %d", ErrFrameTooLarge, n, c.MaxFrame)
+		return nil, 0, fmt.Errorf("%w: frame size %d exceeds max %d", ErrFrameTooLarge, n, c.MaxFrame)
 	}
-	payload, err := r.Peek(lengthFieldSize + n)
-	if err != nil {
-		return nil, err
+	total := lengthFieldSize + n
+	if len(buf) < total {
+		return nil, 0, ErrNeedMore
 	}
-	if err := r.Skip(lengthFieldSize + n); err != nil {
-		return nil, err
-	}
-	return payload[lengthFieldSize:], nil
+	return buf[lengthFieldSize:total], total, nil
 }
 
-// Encode 实现 Codec。
-func (c *LengthFieldCodec) Encode(w Writer, payload []byte) error {
+// Encode 实现 Codec：4B 长度头 + payload，append 到 scratch。
+func (c *LengthFieldCodec) Encode(scratch *[]byte, payload []byte) error {
 	if c.MaxFrame > 0 && len(payload) > c.MaxFrame {
 		return fmt.Errorf("%w: frame size %d exceeds max %d", ErrFrameTooLarge, len(payload), c.MaxFrame)
 	}
-	var header [lengthFieldSize]byte
-	binary.BigEndian.PutUint32(header[:], uint32(len(payload)))
-	if _, err := w.Write(header[:]); err != nil {
-		return err
-	}
-	if len(payload) > 0 {
-		if _, err := w.Write(payload); err != nil {
-			return err
-		}
-	}
+	var hdr [lengthFieldSize]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+	*scratch = append(*scratch, hdr[:]...)
+	*scratch = append(*scratch, payload...)
 	return nil
 }

@@ -2,57 +2,53 @@ package network
 
 import (
 	"context"
-	"sync/atomic"
+
+	gnet "github.com/panjf2000/gnet/v2"
 )
 
-// Server 是业务侧服务端句柄，具体后端由构造 NewServer 时传入的
-// ServerAdapterFactory 决定（如 gnetadapter.NewServerFactory）。
-type Server interface {
-	// Serve 阻塞监听并处理连接，直至 ctx 被取消或发生致命错误。
-	Serve(ctx context.Context) error
-	// Shutdown 优雅关闭服务端。
-	Shutdown(ctx context.Context) error
-	// Count 返回当前活跃连接数。
-	Count() int
+// Server 是业务侧服务端句柄。底层用 gnet.Run（阻塞监听 + 事件循环）。
+// 嵌入 handlerCore 获得 gnet.EventHandler 实现
+type Server struct {
+	*handlerCore
+	addr         string
+	numEventLoop int
 }
 
-// server 是 Server 的核心实现：持有配置与 Handler，实现 Delegate 以便
-// adapter 在连接建立时换取核心 Conn；实际的监听/事件循环全部委托给
-// 内部的 ServerAdapter。
-type server struct {
-	cfg     ServerConfig
-	handler Handler
-	adapter ServerAdapter
-	nextID  atomic.Uint64
-}
-
-var _ Delegate = (*server)(nil)
-
-// NewServer 依据 cfg、业务 h 与后端工厂 af 构造一个 Server。
-// af 通常来自某个 adapter 子包，例如 gnetadapter.NewServerFactory(opts)。
-func NewServer(cfg ServerConfig, h Handler, af ServerAdapterFactory) (Server, error) {
-	if h == nil {
-		return nil, ErrInvalidOption
+// NewServer 构造一个 gnet 后端的 Server。
+//   - addr: 监听地址，如 "tcp://127.0.0.1:9999" 或 "unix:///tmp/x.sock"
+//   - codec: 帧编解码器（如 NewLengthFieldCodec(0)）
+//   - numEventLoop: 事件循环数，0 = gnet 默认（单核）
+//   - h: 事件处理器（OnPacket 必需，OnOpen/OnClose 可选 nil = no-op）
+func NewServer(addr string, codec Codec, numEventLoop int, h Handler) *Server {
+	core := &handlerCore{
+		codec:    codec,
+		handler:  h,
+		engReady: make(chan struct{}),
 	}
-	if af == nil {
-		return nil, ErrInvalidOption
-	}
-	s := &server{cfg: cfg.normalize(), handler: h}
-	a, err := af(s.cfg, s)
-	if err != nil {
-		return nil, err
-	}
-	s.adapter = a
-	return s, nil
+	return &Server{handlerCore: core, addr: addr, numEventLoop: numEventLoop}
 }
 
-func (s *server) Codec() Codec     { return s.cfg.Codec }
-func (s *server) Handler() Handler { return s.handler }
-func (s *server) NewConn(io ConnIO) Conn {
-	id := s.nextID.Add(1)
-	return newSession(id, io, s.cfg.Codec, s.handler)
+// Start 阻塞运行（gnet.Run），直至 ctx 取消或致命错误。调用方通常 go s.Start(ctx)
+func (s *Server) Start(ctx context.Context) error {
+	gopts := []gnet.Option{gnet.WithTicker(true)}
+	if s.numEventLoop > 0 {
+		gopts = append(gopts, gnet.WithNumEventLoop(s.numEventLoop))
+	}
+	return gnet.Run(s, s.addr, gopts...)
 }
 
-func (s *server) Serve(ctx context.Context) error    { return s.adapter.Serve(ctx) }
-func (s *server) Shutdown(ctx context.Context) error { return s.adapter.Shutdown(ctx) }
-func (s *server) Count() int                         { return s.adapter.Count() }
+// Shutdown 优雅关闭：等待 eng 就绪后 Stop
+func (s *Server) Shutdown(ctx context.Context) error {
+	<-s.engReady
+	return s.eng.Stop(ctx)
+}
+
+// Count 返回当前活跃连接数
+func (s *Server) Count() int {
+	select {
+	case <-s.engReady:
+		return s.eng.CountConnections()
+	default:
+		return 0
+	}
+}

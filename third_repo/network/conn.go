@@ -1,48 +1,103 @@
 package network
 
-import "net"
+import (
+	"net"
+	"sync/atomic"
 
-// Conn 是暴露给业务代码的连接句柄，任意 goroutine 均可安全调用其方法。
-// 它是网络库对底层 adapter（gnet/netpoll/...）连接对象的唯一抽象，业务
-// 代码不应，也无法感知具体使用了哪个后端。
-type Conn interface {
-	// ID 返回连接在其所属 Server/Client 内的唯一标识。
-	ID() uint64
+	gnet "github.com/panjf2000/gnet/v2"
+)
 
-	RemoteAddr() net.Addr
-	LocalAddr() net.Addr
+// Conn 是业务层持有的每连接句柄。具体类型（非 interface）——直接持 gnet.Conn，
+// 无 ConnIO/session/Delegate 间接层。loop goroutine 专有 scratch 缓冲，零分配编码。
+//
+// 并发契约：
+//   - WriteDirect/ID/RemoteAddr：仅所属 loop goroutine 调用（in-loop 契约）
+//   - Send/Close：任意 goroutine 安全（off-loop）
+//   - Context/SetContext：任意 goroutine 安全（atomic）
+type Conn struct {
+	id      uint64
+	gc      gnet.Conn     // 直接持 gnet.Conn，无 ConnIO 间接
+	codec   Codec
+	scratch []byte        // per-conn 编码缓冲，loop 专有，零分配
+	closed  atomic.Bool
 
-	// Context/SetContext 用于挂载业务自定义数据（如玩家会话），
-	// 语义等价于 context.Value 但更轻量，读写均需自行保证类型断言正确。
-	Context() any
-	SetContext(ctx any)
+	ctx atomic.Pointer[any]
 
-	// Send 将 payload 经 Codec 编码为一帧后，安全地提交回连接所属的事件
-	// 循环写出。可从任意 goroutine 调用，包括与该连接所属事件循环并发的
-	// 其他 goroutine（如向多个在线连接广播的场景）。
-	//
-	// 注意：Send 走 AsyncWrite 提交路径（编码到独占 buf + 提交 + 下一轮排空），
-	// 即便调用方恰好就在所属事件循环上也是如此。OnPacket/OnTick 等 in-loop
-	// 回调内若需就地回写，应优先用 WriteDirect（直接写 adapter 出站缓冲，
-	// 零提交零分配），避免 Send 的自提交 marshal 税
-	Send(payload []byte) error
+	// addr 在 OnOpen（合法窗口）时缓存，之后任意 goroutine 可安全读
+	remoteAddr net.Addr
+	localAddr  net.Addr
+}
 
-	// WriteDirect 将 payload 经 Codec 编码后直接写入 adapter 的出站缓冲
-	// （in-loop 非并发安全路径），并立即 Flush。
-	//
-	// ⚠ 纯契约 API：调用方必须保证当前就在该连接所属事件循环 goroutine 上
-	// （即仅在 Handler.OnPacket/OnTick 等 in-loop 回调内调用）。off-loop
-	// （广播、主线程）误调会与事件循环对 Writer 的调用竞争（UB）——
-	// 跨 goroutine 写请用 Send。
-	//
-	// 相对 Send：跳过 AsyncWrite 自提交（eventfd+队列+下一轮排空）+ 独占
-	// buf 分配，in-loop 回包场景（如 echo/respond-to-sender）显著更快
-	WriteDirect(payload []byte) error
+func newConn(id uint64, gc gnet.Conn, codec Codec) *Conn {
+	return &Conn{
+		id:         id,
+		gc:         gc,
+		codec:      codec,
+		remoteAddr: gc.RemoteAddr(),
+		localAddr:  gc.LocalAddr(),
+	}
+}
 
-	// Close 关闭连接，触发 Handler.OnClose。可从任意 goroutine 调用，幂等。
-	Close() error
+func (c *Conn) ID() uint64           { return c.id }
+func (c *Conn) RemoteAddr() net.Addr { return c.remoteAddr }
+func (c *Conn) LocalAddr() net.Addr  { return c.localAddr }
+func (c *Conn) Pending() int          { return c.gc.OutboundBuffered() }
 
-	// Pending 返回当前已缓冲但尚未发送到 socket 的出站字节数，
-	// 可用于业务自行实现背压（如超过阈值时降低发送速率）。
-	Pending() int
+func (c *Conn) Context() any {
+	if p := c.ctx.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (c *Conn) SetContext(v any) {
+	c.ctx.Store(&v)
+}
+
+// ContextOf 是 Context() 的泛型类型安全包装。Go 接口不能声明泛型方法，
+// 故 Conn 是具体类型，ContextOf 以自由函数提供编译期类型检查。
+// 调用：sess := network.ContextOf[*Session](conn)。内联，零额外开销
+func ContextOf[T any](c *Conn) T {
+	v := c.Context()
+	if v == nil {
+		var z T
+		return z
+	}
+	return v.(T)
+}
+
+// WriteDirect 是 in-loop 契约直写：codec.Encode 写入 per-conn scratch（append，
+// 零分配），单次 gnet c.Write（1 syscall）。不分配、不 marshal、不走 AsyncWrite。
+//
+// ⚠ 仅在所属 loop goroutine 的 OnPacket 回调内调用。
+// off-loop（广播/主线程）用 Send。误调会竞争 gnet.Conn 的非并发安全 Writer
+func (c *Conn) WriteDirect(payload []byte) error {
+	c.scratch = c.scratch[:0]
+	if err := c.codec.Encode(&c.scratch, payload); err != nil {
+		return err
+	}
+	_, err := c.gc.Write(c.scratch)
+	return err
+}
+
+// Send 是 off-loop 安全写：per-call buf + gnet c.AsyncWrite（提交回所属 loop）。
+// 可从任意 goroutine 调用（广播/主线程 SessionMgr）。buf 在 AsyncWrite 后由
+// gnet drain 时消费（gnet 内部拷贝），调用方无需保活
+func (c *Conn) Send(payload []byte) error {
+	if c.closed.Load() {
+		return ErrClosed
+	}
+	buf := make([]byte, 0, len(payload)+lengthFieldSize)
+	if err := c.codec.Encode(&buf, payload); err != nil {
+		return err
+	}
+	return c.gc.AsyncWrite(buf, nil)
+}
+
+// Close 关闭连接。幂等，可从任意 goroutine 调用
+func (c *Conn) Close() error {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	return c.gc.Close()
 }
